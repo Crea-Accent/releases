@@ -1,0 +1,864 @@
+/** @format */
+
+import { detectExpoPackagerLanIp, getCachedMobileMetadata, resolveMobileApiBaseUrl } from './metadata';
+
+export interface StudioUser {
+	id: string;
+	userId: string;
+	name: string;
+	email: string;
+	icon?: string;
+	roleId?: string;
+	roles?: string[];
+	permissions?: string[];
+}
+
+export interface LinkedTargetItem {
+	linkId: string;
+	dossierId: string;
+	dossierCode: string;
+	dossierName: string;
+	projectId?: string;
+	projectName?: string;
+	scope?: 'dossier' | 'project';
+}
+
+export interface WerkbonPayload {
+	isWerkbon?: boolean;
+	code?: string;
+	status?: string;
+	workedHours?: number;
+	estimatedHours?: number;
+	distanceKm?: number;
+	outboundTravelMinutes?: number;
+	returnTravelMinutes?: number;
+	travelPhase?: 'outbound' | 'on_site' | 'return_trip' | string;
+	arrivedOnSiteAt?: string;
+	returnTripStartedAt?: string;
+	travelMemo?: string;
+	driverId?: string;
+	driverName?: string;
+	materials?: string;
+	notes?: string;
+	customerSignature?: string;
+	technicianIds?: string[];
+	technicianNames?: string[];
+	technicianEmails?: string[];
+}
+
+export interface StudioTeamMember {
+	id: string;
+	name: string;
+	initials?: string;
+	email: string;
+	roleLabel?: string;
+	hasOutlookConnected?: boolean;
+	isCurrentUser?: boolean;
+	cafcaEmployeeId?: number;
+}
+
+export interface AgendaChecklistItem {
+	id: string;
+	text: string;
+	done: boolean;
+}
+
+export type StudioCalendarEventType = 'plaatsbezoek' | 'bespreking' | 'keuring' | 'uitvoering' | 'oplevering' | 'werkbon' | 'taak' | 'call' | 'algemeen' | 'afspraak' | string;
+
+export interface StudioCalendarEvent {
+	id: string;
+	graphEventId?: string;
+	subject: string;
+	bodyPreview?: string;
+	bodyText?: string;
+	location?: string;
+	startAt: string;
+	endAt: string;
+	isAllDay?: boolean;
+	hasSpecificTime?: boolean;
+	deadlineAt?: string | null;
+	isCompleted?: boolean;
+	completionFeedback?: string;
+	isQueued?: boolean;
+	estimatedDurationMinutes?: number;
+	eventType?: StudioCalendarEventType;
+	showAs?: 'free' | 'tentative' | 'busy' | 'oof' | 'workingElsewhere' | string;
+	importance?: 'low' | 'normal' | 'high';
+	isOnlineMeeting?: boolean;
+	onlineMeetingUrl?: string;
+	ownerId?: string;
+	ownerName?: string;
+	ownerEmail?: string;
+	ownerIds?: string[];
+	ownerNames?: string[];
+	ownerEmails?: string[];
+	attendees?: Array<{ name?: string; email?: string }>;
+	organizer?: { name?: string; email?: string };
+	categories?: string[];
+	checklist?: AgendaChecklistItem[];
+	linkedTargets?: LinkedTargetItem[];
+	werkbon?: WerkbonPayload | null;
+	responseStatus?: string;
+	source?: 'graph' | 'studio' | 'cafca' | string;
+}
+
+export interface StudioProjectSummary {
+	id: string;
+	dossierId: string;
+	dossierCode: string;
+	projectCode?: string;
+	isCafcaProject?: boolean;
+	name: string;
+	subdossierLabel?: string;
+	discipline?: string;
+	status?: string;
+	description?: string;
+	duotecnoVersion?: string;
+	hasTrikker?: boolean;
+	hasCanbus?: boolean;
+	hasFloorplan?: boolean;
+	fileEventCount?: number;
+	timelineEventCount?: number;
+	lastActivityAt?: string;
+}
+
+export function isRealProjectSummary(p?: StudioProjectSummary | null): boolean {
+	if (!p || !p.id) return false;
+	const code = String(p.projectCode || '').trim();
+	const sub = String(p.subdossierLabel || '')
+		.trim()
+		.toLowerCase();
+	if (/-subdossier-\d+$/i.test(p.id) || /^subdossier\s*\d+$/i.test(sub)) {
+		return false;
+	}
+	if (/^D\d+-\d+$/i.test(code)) {
+		return false;
+	}
+	return Boolean(p.isCafcaProject || /^(?:P|PL|PRJ)\d+/i.test(code));
+}
+
+export function isRealDossierSummary(d?: StudioDossierSummary | null): boolean {
+	if (!d || !d.id) return false;
+	if (d.isStandaloneProjectContainer) return false;
+	const code = String(d.dossierCode || '').trim();
+	if (/^(?:P|PL|PRJ)\d+$/i.test(code)) return false;
+	return true;
+}
+
+export function formatCleanProjectTitle(projectName = '', dossierName = '', clientName = ''): string {
+	const raw = String(projectName || '').trim();
+	if (!raw) return '';
+	const parts = raw
+		.split(/\s+[—–]\s+/)
+		.map((s) => s.trim())
+		.filter(Boolean);
+	if (parts.length >= 2) {
+		const left = parts[0].toLowerCase();
+		const right = parts.slice(1).join(' — ');
+		const dLower = String(dossierName || '')
+			.trim()
+			.toLowerCase();
+		const cLower = String(clientName || '')
+			.trim()
+			.toLowerCase();
+		if (right.toLowerCase() === left || (dLower && right.toLowerCase() === dLower)) {
+			return parts[0];
+		}
+		if ((cLower && left === cLower) || (dLower && dLower.startsWith(left))) {
+			return `${right} (${parts[0]})`;
+		}
+	}
+	return raw;
+}
+
+function projectCodeSortScore(projectCode = ''): number {
+	const clean = String(projectCode || '')
+		.trim()
+		.toUpperCase();
+	const m = clean.match(/^(?:PL|PRJ|P)?(\d{4})(\d+)$/);
+	if (m) {
+		const year = Number(m[1]) || 0;
+		const seq = Number(m[2]) || 0;
+		return year * 100000 + seq;
+	}
+	const digits = clean.replace(/\D+/g, '');
+	return Number(digits) || 0;
+}
+
+export interface FlattenedCafcaProjectItem {
+	id: string;
+	name: string;
+	projectCode?: string;
+	subdossierLabel?: string;
+	discipline?: string;
+	dossierId: string;
+	dossierCode: string;
+	dossierName: string;
+	dossierAddress?: string;
+	isStandaloneProject?: boolean;
+}
+
+export function extractSortedCafcaProjects(dossiers: StudioDossierSummary[]): FlattenedCafcaProjectItem[] {
+	const list: FlattenedCafcaProjectItem[] = [];
+	const seenIds = new Set<string>();
+	for (const d of dossiers) {
+		const isStandalone = !isRealDossierSummary(d);
+		for (const p of d.projects || []) {
+			if (!isRealProjectSummary(p)) continue;
+			const key = String(p.projectCode || p.id).toUpperCase();
+			if (seenIds.has(key)) continue;
+			seenIds.add(key);
+			list.push({
+				id: p.id,
+				name: p.name,
+				projectCode: p.projectCode,
+				subdossierLabel: p.subdossierLabel,
+				discipline: p.discipline,
+				dossierId: d.id,
+				dossierCode: isStandalone ? '' : d.dossierCode,
+				dossierName: d.clientName || d.name,
+				dossierAddress: p.description || d.address,
+				isStandaloneProject: isStandalone,
+			});
+		}
+	}
+	list.sort((a, b) => projectCodeSortScore(b.projectCode || b.id) - projectCodeSortScore(a.projectCode || a.id));
+	return list;
+}
+
+function sanitizeDossierProjects(dossiers: StudioDossierSummary[]): StudioDossierSummary[] {
+	return dossiers.map((d) => ({
+		...d,
+		projects: (d.projects || []).filter(isRealProjectSummary).map((p) => ({
+			...p,
+			name: formatCleanProjectTitle(p.name, d.name, d.clientName),
+		})),
+	}));
+}
+
+export interface StudioDossierSummary {
+	id: string;
+	dossierCode: string;
+	isStandaloneProjectContainer?: boolean;
+	name: string;
+	clientName?: string;
+	address?: string;
+	contractor?: string;
+	architect?: string;
+	status?: string;
+	tags?: string[];
+	contactEmails?: string[];
+	projects?: StudioProjectSummary[];
+	offertes?: Array<{
+		id: string;
+		code?: string;
+		title: string;
+		amount?: number;
+		status?: string;
+		fileName?: string;
+		updatedAt?: string;
+	}>;
+	werkbonnen?: Array<{
+		id: string;
+		code?: string;
+		title: string;
+		status?: string;
+		date?: string;
+		technician?: string;
+	}>;
+	lastActivityAt?: string;
+}
+
+export interface StudioTimelineEvent {
+	id: string;
+	dossierId: string;
+	dossierCode?: string;
+	projectId?: string;
+	projectName?: string;
+	scope?: 'dossier' | 'project' | 'multi';
+	category: 'mail' | 'schema' | 'duotecno' | 'offerte' | 'ticket' | 'file' | 'change' | 'note' | 'werkbon' | 'agenda' | string;
+	title: string;
+	description?: string;
+	actorName?: string;
+	actorEmail?: string;
+	actorRole?: string;
+	newStatus?: string;
+	occurredAt: string;
+	metadata?: Record<string, any>;
+}
+
+export interface StudioDossierDetail {
+	dossier: StudioDossierSummary;
+	projects: StudioProjectSummary[];
+	masterTimeline: StudioTimelineEvent[];
+	projectTimelines: Record<string, StudioTimelineEvent[]>;
+	mailThreads: Array<{
+		id: string;
+		subject: string;
+		snippet?: string;
+		lastMessageAt?: string;
+		messageCount?: number;
+		messages?: Array<{
+			id: string;
+			subject: string;
+			from?: { name?: string; email?: string };
+			to?: Array<{ name?: string; email?: string }>;
+			bodyPreview?: string;
+			bodyText?: string;
+			sentAt: string;
+			direction?: 'inbound' | 'outbound';
+		}>;
+	}>;
+}
+
+export interface StudioMailMessage {
+	graphMessageId: string;
+	internetMessageId?: string;
+	conversationId: string;
+	subject: string;
+	from: { name: string; email: string };
+	to: Array<{ name: string; email: string }>;
+	cc?: Array<{ name: string; email: string }>;
+	bodyPreview: string;
+	bodyText?: string;
+	bodyHtml?: string;
+	hasAttachments?: boolean;
+	attachments?: Array<{ id?: string; name: string; size?: number; contentType?: string }>;
+	sentAt: string;
+	isRead: boolean;
+	folder?: string;
+	categories?: string[];
+	threadMessages?: StudioMailMessage[];
+	linkedThread?: {
+		threadId: string;
+		dossierId: string;
+		projectId?: string;
+		projectName?: string;
+		dossierCode?: string;
+		links?: LinkedTargetItem[];
+	} | null;
+	suggestions?: Array<{
+		dossierId: string;
+		dossierCode: string;
+		dossierName: string;
+		projectId?: string;
+		projectName?: string;
+		reason?: string;
+	}>;
+}
+
+const CLOUD_FALLBACK_BASE = 'https://account.crea-accent.app';
+
+function resolvePreferredApiBases(domainOverride?: string): string[] {
+	const meta = getCachedMobileMetadata();
+	const lanIp = detectExpoPackagerLanIp() || meta.lanHost || '172.16.10.186';
+	const configuredBase = resolveMobileApiBaseUrl(domainOverride || meta.domain);
+	const bases: string[] = [];
+	if (lanIp) {
+		bases.push(`http://${lanIp}:4001`);
+	}
+	if (!bases.includes(configuredBase)) {
+		bases.push(configuredBase);
+	}
+	if (!bases.includes(CLOUD_FALLBACK_BASE)) {
+		bases.push(CLOUD_FALLBACK_BASE);
+	}
+	return bases;
+}
+
+async function fetchStudioJson<T>(path: string, init?: RequestInit, domainOverride?: string): Promise<T> {
+	const bases = resolvePreferredApiBases(domainOverride);
+	const cleanPath = path.startsWith('/') ? path : `/${path}`;
+
+	const headers: Record<string, string> = {
+		Accept: 'application/json',
+		'Content-Type': 'application/json',
+		...((init?.headers as Record<string, string>) || {}),
+	};
+
+	let lastErr: any = null;
+	for (let i = 0; i < bases.length; i++) {
+		const base = bases[i];
+		const isLast = i === bases.length - 1;
+		const timeoutMs = base.startsWith('http://') ? 18000 : 20000;
+		try {
+			const controller = new AbortController();
+			const timeout = setTimeout(() => controller.abort(), timeoutMs);
+			const res = await fetch(`${base}${cleanPath}`, {
+				...init,
+				headers,
+				signal: controller.signal,
+			});
+			clearTimeout(timeout);
+			if (res.ok) {
+				return (await res.json()) as T;
+			}
+			if (!isLast && res.status >= 500) {
+				continue;
+			}
+			const errBody = await res.json().catch(() => ({}));
+			throw new Error(errBody?.error || `HTTP ${res.status}`);
+		} catch (err: any) {
+			lastErr = err;
+			if (!isLast) {
+				continue;
+			}
+		}
+	}
+	throw lastErr || new Error('Verbinding met Studio API mislukt');
+}
+
+export async function loginWithEmailPassword(email: string, password: string, domain?: string): Promise<StudioUser> {
+	const res = await fetchStudioJson<{ data?: StudioUser; error?: string }>(
+		'/secure/auth/verify',
+		{
+			method: 'POST',
+			body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
+		},
+		domain
+	);
+	if (!res?.data) {
+		throw new Error(res?.error || 'Ongeldige inloggegevens');
+	}
+	return res.data;
+}
+
+export async function fetchUserAppearance(userIdOrEmail: string, domain?: string): Promise<{ theme?: 'system' | 'dark' | 'light'; accent?: string } | null> {
+	const key = String(userIdOrEmail || '').trim();
+	if (!key) return null;
+	try {
+		const res = await fetchStudioJson<{ appearance?: { theme?: 'system' | 'dark' | 'light'; accent?: string } }>(`/secure/users/${encodeURIComponent(key)}`, undefined, domain);
+		return res?.appearance || null;
+	} catch {
+		return null;
+	}
+}
+
+export async function saveUserAppearance(userIdOrEmail: string, appearance: { theme?: 'system' | 'dark' | 'light'; accent?: string }, domain?: string): Promise<void> {
+	const key = String(userIdOrEmail || '').trim();
+	if (!key) return;
+	try {
+		await fetchStudioJson(
+			`/secure/users/${encodeURIComponent(key)}`,
+			{
+				method: 'PATCH',
+				body: JSON.stringify({
+					appearance: {
+						...appearance,
+						clientSync: true,
+					},
+				}),
+			},
+			domain
+		);
+	} catch {}
+}
+
+function cleanPersonName(raw = ''): string {
+	return String(raw || '')
+		.replace(/\b(?:crea[\s-]*accent|bvba|bv)\b/gi, '')
+		.replace(/\s+/g, ' ')
+		.trim()
+		.toLowerCase();
+}
+
+export function doesEventBelongToLoggedInUser(ev: StudioCalendarEvent, user: { userId?: string; userEmail?: string; userName?: string }, teamMembers: StudioTeamMember[] = []): boolean {
+	const rawEmail = String(user.userEmail || '')
+		.trim()
+		.toLowerCase();
+	const rawId = String(user.userId || '').trim();
+	const rawName = cleanPersonName(user.userName);
+
+	const matchedMember =
+		teamMembers.find((m) => (rawEmail && m.email?.toLowerCase() === rawEmail) || (rawId && m.id === rawId) || (rawName && cleanPersonName(m.name) === rawName)) ||
+		teamMembers.find((m) => m.isCurrentUser);
+
+	const targetIds = new Set([rawId, matchedMember?.id || ''].filter(Boolean));
+	const targetEmails = new Set([rawEmail, matchedMember?.email?.toLowerCase() || ''].filter(Boolean));
+	const targetNames = new Set([rawName, cleanPersonName(matchedMember?.name)].filter(Boolean));
+	const targetFirstNames = new Set(
+		Array.from(targetNames)
+			.map((n) => n.split(/\s+/)[0] || '')
+			.filter((f) => f.length >= 3)
+	);
+
+	if (targetIds.size === 0 && targetEmails.size === 0 && targetNames.size === 0) {
+		return true;
+	}
+
+	if (ev.ownerId && targetIds.has(ev.ownerId)) return true;
+	if (ev.ownerEmail && targetEmails.has(ev.ownerEmail.toLowerCase())) return true;
+	if (ev.ownerName) {
+		const cleanedOwner = cleanPersonName(ev.ownerName);
+		if (targetNames.has(cleanedOwner)) return true;
+		const ownerParts = ev.ownerName.split(',').map((s) => cleanPersonName(s));
+		for (const part of ownerParts) {
+			if (targetNames.has(part)) return true;
+			const first = part.split(/\s+/)[0] || '';
+			if (first && targetFirstNames.has(first)) return true;
+		}
+	}
+
+	if ((ev.ownerIds || []).some((id) => targetIds.has(id))) return true;
+	if ((ev.ownerEmails || []).some((em) => targetEmails.has(em.toLowerCase()))) return true;
+	if (
+		(ev.ownerNames || []).some((nm) => {
+			const c = cleanPersonName(nm);
+			const f = c.split(/\s+/)[0] || '';
+			return targetNames.has(c) || (Boolean(f) && targetFirstNames.has(f));
+		})
+	) {
+		return true;
+	}
+
+	if (ev.werkbon) {
+		if ((ev.werkbon.technicianIds || []).some((id) => targetIds.has(id))) return true;
+		if ((ev.werkbon.technicianEmails || []).some((em) => targetEmails.has(em.toLowerCase()))) return true;
+		if (
+			(ev.werkbon.technicianNames || []).some((nm) => {
+				const c = cleanPersonName(nm);
+				const f = c.split(/\s+/)[0] || '';
+				return targetNames.has(c) || (Boolean(f) && targetFirstNames.has(f));
+			})
+		) {
+			return true;
+		}
+	}
+
+	if ((ev.attendees || []).some((att) => att.email && targetEmails.has(att.email.toLowerCase()))) {
+		return true;
+	}
+
+	return false;
+}
+
+export async function fetchCalendarWorkspace(params?: {
+	userId?: string;
+	userEmail?: string;
+	userName?: string;
+	startIso?: string;
+	endIso?: string;
+	dossierId?: string;
+	search?: string;
+	domain?: string;
+}): Promise<{
+	events: StudioCalendarEvent[];
+	queuedTasks: StudioCalendarEvent[];
+	teamMembers: StudioTeamMember[];
+	dossiers: StudioDossierSummary[];
+	activeTimer?: any | null;
+}> {
+	const qs = new URLSearchParams();
+	const effectiveUserParam = params?.userEmail || params?.userId || '';
+	if (effectiveUserParam) qs.set('userId', effectiveUserParam);
+	if (params?.startIso) qs.set('start', params.startIso);
+	if (params?.endIso) qs.set('end', params.endIso);
+	if (params?.dossierId) qs.set('dossierId', params.dossierId);
+	if (params?.search) qs.set('search', params.search);
+	const query = qs.toString() ? `?${qs.toString()}` : '';
+	const data = await fetchStudioJson<{
+		events?: StudioCalendarEvent[];
+		queuedTasks?: StudioCalendarEvent[];
+		teamMembers?: StudioTeamMember[];
+		dossiers?: StudioDossierSummary[];
+		activeTimer?: any | null;
+	}>(`/secure/calendar/events${query}`, undefined, params?.domain);
+
+	const rawEvents = Array.isArray(data?.events) ? data.events : [];
+	const rawQueued = Array.isArray(data?.queuedTasks) ? data.queuedTasks : [];
+	const teamMembers = Array.isArray(data?.teamMembers) ? data.teamMembers : [];
+	const userFilter = {
+		userId: params?.userId,
+		userEmail: params?.userEmail,
+		userName: params?.userName,
+	};
+
+	return {
+		events: rawEvents.filter((ev) => doesEventBelongToLoggedInUser(ev, userFilter, teamMembers)),
+		queuedTasks: rawQueued.filter((ev) => doesEventBelongToLoggedInUser(ev, userFilter, teamMembers)),
+		teamMembers,
+		dossiers: sanitizeDossierProjects(Array.isArray(data?.dossiers) ? data.dossiers : []),
+		activeTimer: data?.activeTimer !== undefined ? data.activeTimer : undefined,
+	};
+}
+
+export async function syncActiveWerkbonTimerToServer(userId: string, activeTimer: any | null, domain?: string): Promise<void> {
+	try {
+		await fetchStudioJson(
+			'/secure/calendar/events',
+			{
+				method: 'PATCH',
+				body: JSON.stringify({
+					action: 'syncTimer',
+					userId,
+					activeTimer,
+				}),
+			},
+			domain
+		);
+	} catch {}
+}
+
+export async function createCalendarItem(
+	payload: {
+		userId?: string;
+		subject: string;
+		eventType: StudioCalendarEventType;
+		location?: string;
+		bodyText?: string;
+		startAt: string;
+		endAt: string;
+		isAllDay?: boolean;
+		hasSpecificTime?: boolean;
+		deadlineAt?: string | null;
+		isQueued?: boolean;
+		syncToOutlook?: boolean;
+		showAs?: string;
+		importance?: 'low' | 'normal' | 'high';
+		isOnlineMeeting?: boolean;
+		ownerId?: string;
+		technicianIds?: string[];
+		checklist?: AgendaChecklistItem[];
+		categories?: string[];
+		dossierId?: string;
+		projectId?: string;
+		targets?: Array<{ dossierId: string; projectId?: string }>;
+		isWerkbon?: boolean;
+		werkbon?: Partial<WerkbonPayload>;
+	},
+	domain?: string
+): Promise<StudioCalendarEvent> {
+	const res = await fetchStudioJson<{ event: StudioCalendarEvent }>(
+		'/secure/calendar/events',
+		{
+			method: 'POST',
+			body: JSON.stringify(payload),
+		},
+		domain
+	);
+	return res.event;
+}
+
+export async function updateCalendarItem(
+	payload: {
+		eventId: string;
+		graphEventId?: string;
+		userId?: string;
+		action?: 'update' | 'addLink' | 'removeLink' | 'rsvp';
+		subject?: string;
+		location?: string;
+		bodyText?: string;
+		startAt?: string;
+		endAt?: string;
+		isAllDay?: boolean;
+		hasSpecificTime?: boolean;
+		deadlineAt?: string | null;
+		isQueued?: boolean;
+		syncToOutlook?: boolean;
+		isCompleted?: boolean;
+		completionFeedback?: string;
+		eventType?: string;
+		showAs?: string;
+		importance?: 'low' | 'normal' | 'high';
+		isOnlineMeeting?: boolean;
+		ownerId?: string;
+		technicianIds?: string[];
+		checklist?: AgendaChecklistItem[];
+		categories?: string[];
+		dossierId?: string;
+		projectId?: string;
+		targets?: Array<{ dossierId: string; projectId?: string }>;
+		linkId?: string;
+		response?: 'accept' | 'tentativelyAccept' | 'decline';
+		isWerkbon?: boolean;
+		werkbon?: Partial<WerkbonPayload>;
+		eventSnapshot?: Partial<StudioCalendarEvent>;
+	},
+	domain?: string
+): Promise<StudioCalendarEvent> {
+	const res = await fetchStudioJson<{ event: StudioCalendarEvent }>(
+		'/secure/calendar/events',
+		{
+			method: 'PATCH',
+			body: JSON.stringify(payload),
+		},
+		domain
+	);
+	return res.event;
+}
+
+export async function deleteCalendarItem(eventId: string, graphEventId?: string, userId?: string, domain?: string): Promise<boolean> {
+	const qs = new URLSearchParams({ eventId });
+	if (graphEventId) qs.set('graphEventId', graphEventId);
+	if (userId) qs.set('userId', userId);
+	await fetchStudioJson(`/secure/calendar/events?${qs.toString()}`, { method: 'DELETE' }, domain);
+	return true;
+}
+
+export async function fetchAllDossiers(domain?: string): Promise<StudioDossierSummary[]> {
+	const res = await fetchStudioJson<{ dossiers?: StudioDossierSummary[]; data?: StudioDossierSummary[] }>('/secure/dossiers', undefined, domain);
+	const list = Array.isArray(res?.dossiers) ? res.dossiers : Array.isArray(res?.data) ? res.data : [];
+	return sanitizeDossierProjects(list).filter(isRealDossierSummary);
+}
+
+export async function fetchDossierDetail(dossierId: string, userId?: string, domain?: string): Promise<StudioDossierDetail> {
+	const qs = userId ? `?userId=${encodeURIComponent(userId)}` : '';
+	const res = await fetchStudioJson<any>(`/secure/dossiers/${encodeURIComponent(dossierId)}${qs}`, undefined, domain);
+	const payload = res?.data || res;
+	return {
+		dossier: payload?.dossier || payload,
+		projects: Array.isArray(payload?.projects) ? payload.projects : Array.isArray(payload?.dossier?.projects) ? payload.dossier.projects : [],
+		masterTimeline: Array.isArray(payload?.masterTimeline) ? payload.masterTimeline : [],
+		projectTimelines: payload?.projectTimelines || {},
+		mailThreads: Array.isArray(payload?.mailThreads) ? payload.mailThreads : [],
+	};
+}
+
+export async function createDossierOrSubproject(
+	payload: {
+		mode: 'dossier' | 'project';
+		dossierId?: string;
+		dossierCode?: string;
+		name: string;
+		clientName?: string;
+		address?: string;
+		contractor?: string;
+		architect?: string;
+		discipline?: string;
+		subdossierLabel?: string;
+		description?: string;
+		actorName?: string;
+		actorEmail?: string;
+	},
+	domain?: string
+): Promise<any> {
+	return fetchStudioJson(
+		'/secure/dossiers',
+		{
+			method: 'POST',
+			body: JSON.stringify(payload),
+		},
+		domain
+	);
+}
+
+export async function logDossierTimelineUpdate(
+	dossierId: string,
+	payload: {
+		projectId?: string;
+		category: 'change' | 'note' | 'werkbon' | 'schema' | 'duotecno' | 'offerte' | 'agenda';
+		title: string;
+		description?: string;
+		newStatus?: string;
+		actorName?: string;
+		actorEmail?: string;
+		metadata?: Record<string, any>;
+	},
+	domain?: string
+): Promise<StudioTimelineEvent> {
+	const res = await fetchStudioJson<{ event: StudioTimelineEvent }>(
+		`/secure/dossiers/${encodeURIComponent(dossierId)}`,
+		{
+			method: 'POST',
+			body: JSON.stringify({
+				dossierId,
+				...payload,
+			}),
+		},
+		domain
+	);
+	return res.event;
+}
+
+export async function fetchMailboxMessages(params?: { userId?: string; folder?: 'inbox' | 'sentitems' | 'archive' | 'deleteditems'; search?: string; top?: number; domain?: string }): Promise<{
+	messages: StudioMailMessage[];
+	connectedEmail?: string;
+	dossiers: StudioDossierSummary[];
+}> {
+	const qs = new URLSearchParams();
+	if (params?.userId) qs.set('userId', params.userId);
+	qs.set('folder', params?.folder || 'inbox');
+	if (params?.search) qs.set('search', params.search);
+	qs.set('top', String(params?.top || 30));
+
+	const res = await fetchStudioJson<{
+		messages?: StudioMailMessage[];
+		connectedEmail?: string;
+		dossiers?: StudioDossierSummary[];
+	}>(`/secure/mail/messages?${qs.toString()}`, undefined, params?.domain);
+
+	return {
+		messages: Array.isArray(res?.messages) ? res.messages : [],
+		connectedEmail: res?.connectedEmail,
+		dossiers: Array.isArray(res?.dossiers) ? res.dossiers : [],
+	};
+}
+
+export async function performMailMessageAction(
+	payload: {
+		userId?: string;
+		messageId: string;
+		messageIds?: string[];
+		action: 'markread' | 'markunread' | 'flag' | 'unflag' | 'archive' | 'delete';
+		permanent?: boolean;
+	},
+	domain?: string
+): Promise<any> {
+	return fetchStudioJson(
+		'/secure/mail/messages',
+		{
+			method: 'POST',
+			body: JSON.stringify(payload),
+		},
+		domain
+	);
+}
+
+export async function linkMailThreadToDossier(
+	payload: {
+		userId?: string;
+		dossierId: string;
+		projectId?: string;
+		projectName?: string;
+		conversationId?: string;
+		graphMessageId?: string;
+		messageSnapshot?: Partial<StudioMailMessage>;
+	},
+	domain?: string
+): Promise<any> {
+	return fetchStudioJson(
+		'/secure/mail/link',
+		{
+			method: 'POST',
+			body: JSON.stringify(payload),
+		},
+		domain
+	);
+}
+
+export async function sendStudioEmail(
+	payload: {
+		userId?: string;
+		to: string;
+		cc?: string;
+		subject: string;
+		bodyText: string;
+		importance?: 'low' | 'normal' | 'high';
+		replyToGraphMessageId?: string;
+		inReplyToInternetMessageId?: string;
+		conversationId?: string;
+		dossierId?: string;
+		projectId?: string;
+		projectName?: string;
+	},
+	domain?: string
+): Promise<any> {
+	return fetchStudioJson(
+		'/secure/mail/send',
+		{
+			method: 'POST',
+			body: JSON.stringify(payload),
+		},
+		domain
+	);
+}
