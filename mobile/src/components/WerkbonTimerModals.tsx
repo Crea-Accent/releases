@@ -1,0 +1,1992 @@
+/** @format */
+
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Haptics from 'expo-haptics';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ActivityIndicator, Modal, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { Circle, Svg } from 'react-native-svg';
+import { createCalendarItem, extractSortedCafcaProjects, isRealDossierSummary, type StudioCalendarEvent, type StudioDossierSummary, type StudioTeamMember, updateCalendarItem } from '../api';
+import { Calendar, Car, Check, ChevronDown, ChevronUp, Clock, Folder, MapPin, Pause, Play, Plus, Square, X } from '../icons';
+import { type DrivingTimeEstimate, getEffectiveEventLocation, getOfficeDrivingEstimateToAddress, getUserCurrentAddress } from '../location';
+import { type MobileThemePalette } from '../theme';
+
+const ACTIVE_TIMER_STORAGE_KEY = 'crea_accent_mobile_active_werkbon_timer_v1';
+
+export interface ActiveWerkbonTimer {
+	eventId: string;
+	graphEventId?: string;
+	subject: string;
+	werkbonCode?: string;
+	dossierId?: string;
+	dossierName?: string;
+	locationAddress?: string;
+	targetLat?: number;
+	targetLon?: number;
+	travelPhase?: 'outbound' | 'on_site' | 'return_trip';
+	onSiteSinceCandidateMs?: number;
+	arrivedOnSiteAtMs?: number;
+	offSiteSinceCandidateMs?: number;
+	returnTripStartedAtMs?: number;
+	outboundTravelMinutes?: number;
+	returnTravelMinutes?: number;
+	travelMemo?: string;
+	startedAtMs: number;
+	accumulatedMs?: number;
+	isPaused?: boolean;
+	pausedAtMs?: number;
+	priorWorkedHours: number;
+	priorMaterials?: string;
+	distanceKm?: number;
+	technicianIds?: string[];
+	technicianNames?: string[];
+	technicianEmails?: string[];
+}
+
+export async function loadActiveWerkbonTimer(): Promise<ActiveWerkbonTimer | null> {
+	try {
+		const raw = await AsyncStorage.getItem(ACTIVE_TIMER_STORAGE_KEY);
+		if (!raw) return null;
+		const parsed = JSON.parse(raw) as ActiveWerkbonTimer;
+		if (parsed && parsed.eventId && typeof parsed.startedAtMs === 'number') {
+			return parsed;
+		}
+	} catch {}
+	return null;
+}
+
+export async function saveActiveWerkbonTimer(timer: ActiveWerkbonTimer | null): Promise<void> {
+	try {
+		if (!timer) {
+			await AsyncStorage.removeItem(ACTIVE_TIMER_STORAGE_KEY);
+		} else {
+			await AsyncStorage.setItem(ACTIVE_TIMER_STORAGE_KEY, JSON.stringify(timer));
+		}
+	} catch {}
+}
+
+export function getTimerElapsedMs(timerOrStartedAt: ActiveWerkbonTimer | number, nowMs = Date.now()): number {
+	if (typeof timerOrStartedAt === 'number') {
+		return Math.max(0, nowMs - timerOrStartedAt);
+	}
+	const base = Math.max(0, Number(timerOrStartedAt.accumulatedMs || 0));
+	if (timerOrStartedAt.isPaused) {
+		return base;
+	}
+	return base + Math.max(0, nowMs - timerOrStartedAt.startedAtMs);
+}
+
+export function formatElapsedTimer(timerOrStartedAt: ActiveWerkbonTimer | number, nowMs = Date.now()): string {
+	const totalSec = Math.max(0, Math.floor(getTimerElapsedMs(timerOrStartedAt, nowMs) / 1000));
+	const hrs = Math.floor(totalSec / 3600);
+	const mins = Math.floor((totalSec % 3600) / 60);
+	const secs = totalSec % 60;
+	if (hrs > 0) {
+		return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+	}
+	return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatElapsedTimerHMS(timerOrStartedAt: ActiveWerkbonTimer | number, nowMs = Date.now()): string {
+	const totalSec = Math.max(0, Math.floor(getTimerElapsedMs(timerOrStartedAt, nowMs) / 1000));
+	const hrs = Math.floor(totalSec / 3600);
+	const mins = Math.floor((totalSec % 3600) / 60);
+	const secs = totalSec % 60;
+	return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function pauseActiveWerkbonTimer(timer: ActiveWerkbonTimer, nowMs = Date.now()): ActiveWerkbonTimer {
+	if (timer.isPaused) return timer;
+	const nextAccumulated = Math.max(0, Number(timer.accumulatedMs || 0)) + Math.max(0, nowMs - timer.startedAtMs);
+	return {
+		...timer,
+		accumulatedMs: nextAccumulated,
+		isPaused: true,
+		pausedAtMs: nowMs,
+	};
+}
+
+export function resumeActiveWerkbonTimer(timer: ActiveWerkbonTimer, nowMs = Date.now()): ActiveWerkbonTimer {
+	if (!timer.isPaused) return timer;
+	return {
+		...timer,
+		startedAtMs: nowMs,
+		isPaused: false,
+		pausedAtMs: undefined,
+	};
+}
+
+interface StartWerkbonModalProps {
+	visible: boolean;
+	activeDay: Date;
+	dayEvents: StudioCalendarEvent[];
+	queuedTasks: StudioCalendarEvent[];
+	dossiers: StudioDossierSummary[];
+	teamMembers?: StudioTeamMember[];
+	currentUserName?: string;
+	drivingByEventId?: Record<string, DrivingTimeEstimate>;
+	userId: string;
+	domain: string;
+	theme: MobileThemePalette;
+	onClose: () => void;
+	onStartTimer: (timer: ActiveWerkbonTimer, updatedOrCreatedEvent: StudioCalendarEvent) => void;
+}
+
+export function StartWerkbonModal({
+	visible,
+	activeDay,
+	dayEvents,
+	queuedTasks,
+	dossiers,
+	teamMembers = [],
+	currentUserName = '',
+	drivingByEventId,
+	userId,
+	domain,
+	theme,
+	onClose,
+	onStartTimer,
+}: StartWerkbonModalProps) {
+	// Sort day events so explicit werkbonnen appear first, followed by other items on that day
+	const candidateEvents = useMemo(() => {
+		return [...dayEvents].sort((a, b) => {
+			const aWb = a.eventType === 'werkbon' || Boolean(a.werkbon?.isWerkbon);
+			const bWb = b.eventType === 'werkbon' || Boolean(b.werkbon?.isWerkbon);
+			if (aWb !== bWb) return aWb ? -1 : 1;
+			return new Date(a.startAt).getTime() - new Date(b.startAt).getTime();
+		});
+	}, [dayEvents]);
+
+	const currentSelfMember = useMemo(() => {
+		const uidLower = (userId || '').trim().toLowerCase();
+		const unameLower = (currentUserName || '').trim().toLowerCase();
+		return (
+			teamMembers.find(
+				(m) =>
+					(uidLower && (m.id.toLowerCase() === uidLower || (m.email && m.email.toLowerCase() === uidLower))) ||
+					(unameLower && m.name.toLowerCase() === unameLower) ||
+					Boolean(m.isCurrentUser)
+			) || teamMembers[0]
+		);
+	}, [teamMembers, userId, currentUserName]);
+
+	const [showCreateNew, setShowCreateNew] = useState(false);
+	const [newSubject, setNewSubject] = useState('');
+	const [selectedDossierId, setSelectedDossierId] = useState('');
+	const [selectedProjectId, setSelectedProjectId] = useState('');
+	const [selectedTechIds, setSelectedTechIds] = useState<string[]>([]);
+	const [dossierSearch, setDossierSearch] = useState('');
+	const [projectSearch, setProjectSearch] = useState('');
+	const [showDossierPicker, setShowDossierPicker] = useState(false);
+	const [showProjectPicker, setShowProjectPicker] = useState(false);
+	const [dossierRenderLimit, setDossierRenderLimit] = useState(80);
+	const [projectRenderLimit, setProjectRenderLimit] = useState(80);
+	const [busy, setBusy] = useState(false);
+	const [errorMsg, setErrorMsg] = useState<string | null>(null);
+	const [currentUserAddress, setCurrentUserAddress] = useState<string>('');
+
+	useEffect(() => {
+		if (!visible) return;
+		let cancelled = false;
+		void getUserCurrentAddress(false).then((addr) => {
+			if (!cancelled && addr) setCurrentUserAddress(addr);
+		});
+		void getUserCurrentAddress(true).then((addr) => {
+			if (!cancelled && addr) setCurrentUserAddress(addr);
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [visible]);
+
+	useEffect(() => {
+		if (visible) {
+			setShowCreateNew(candidateEvents.length === 0 && queuedTasks.length === 0);
+			setNewSubject('');
+			setSelectedDossierId('');
+			setSelectedProjectId('');
+			setSelectedTechIds(currentSelfMember ? [currentSelfMember.id] : []);
+			setDossierSearch('');
+			setProjectSearch('');
+			setShowDossierPicker(false);
+			setShowProjectPicker(false);
+			setErrorMsg(null);
+		}
+	}, [visible, candidateEvents.length, queuedTasks.length, currentSelfMember]);
+
+	const realDossiers = useMemo(() => dossiers.filter(isRealDossierSummary), [dossiers]);
+	const selectedDossier = useMemo(() => realDossiers.find((d) => d.id === selectedDossierId), [realDossiers, selectedDossierId]);
+
+	const allProjects = useMemo(() => extractSortedCafcaProjects(dossiers), [dossiers]);
+
+	const selectedProject = useMemo(() => allProjects.find((p) => p.id === selectedProjectId), [allProjects, selectedProjectId]);
+
+	useEffect(() => {
+		setDossierRenderLimit(80);
+	}, [dossierSearch, showDossierPicker]);
+
+	useEffect(() => {
+		setProjectRenderLimit(80);
+	}, [projectSearch, selectedDossierId, showProjectPicker]);
+
+	const filteredDossiers = useMemo(() => {
+		const q = dossierSearch.trim().toLowerCase();
+		if (!q) return realDossiers;
+		return realDossiers.filter(
+			(d) => d.name.toLowerCase().includes(q) || d.dossierCode.toLowerCase().includes(q) || (d.clientName || '').toLowerCase().includes(q) || (d.address || '').toLowerCase().includes(q)
+		);
+	}, [realDossiers, dossierSearch]);
+
+	const filteredProjects = useMemo(() => {
+		const pool = selectedDossier ? allProjects.filter((p) => p.dossierId === selectedDossier.id) : allProjects;
+		const q = projectSearch.trim().toLowerCase();
+		if (!q) return pool;
+		return pool.filter(
+			(p) =>
+				p.name.toLowerCase().includes(q) ||
+				(p.projectCode || '').toLowerCase().includes(q) ||
+				(p.subdossierLabel || '').toLowerCase().includes(q) ||
+				p.dossierCode.toLowerCase().includes(q) ||
+				p.dossierName.toLowerCase().includes(q)
+		);
+	}, [allProjects, selectedDossier, projectSearch]);
+
+	const resolveActiveTechLists = (existingWb?: StudioCalendarEvent['werkbon']) => {
+		const activeIds = selectedTechIds.length > 0 ? [...selectedTechIds] : currentSelfMember ? [currentSelfMember.id] : [];
+		// Also merge any already-assigned colleagues on an existing werkbon behind the selected list
+		for (const eid of existingWb?.technicianIds || []) {
+			if (eid && !activeIds.includes(eid)) activeIds.push(eid);
+		}
+		const members = activeIds.map((id) => teamMembers.find((m) => m.id === id)).filter(Boolean) as StudioTeamMember[];
+		return {
+			technicianIds: members.length > 0 ? members.map((m) => m.id) : activeIds,
+			technicianNames: members.length > 0 ? members.map((m) => m.name) : currentUserName ? [currentUserName] : existingWb?.technicianNames || [],
+			technicianEmails: members.length > 0 ? members.map((m) => m.email || '') : existingWb?.technicianEmails || [],
+		};
+	};
+
+	const handleSelectExistingBon = async (ev: StudioCalendarEvent) => {
+		setBusy(true);
+		setErrorMsg(null);
+		try {
+			const now = new Date();
+			const nowMs = now.getTime();
+			const linked = ev.linkedTargets?.[0];
+			const effectiveLoc = getEffectiveEventLocation(ev, dossiers);
+			const officeEst = effectiveLoc ? await getOfficeDrivingEstimateToAddress(effectiveLoc) : null;
+			const resolvedDistKm = officeEst?.distanceKm || Number(ev.werkbon?.distanceKm || 0) || undefined;
+			const techLists = resolveActiveTechLists(ev.werkbon);
+
+			const nextWerkbon = {
+				...(ev.werkbon || {}),
+				isWerkbon: true,
+				status: 'in_progress',
+				distanceKm: resolvedDistKm,
+				driverId: techLists.technicianIds[0],
+				driverName: techLists.technicianNames[0],
+				technicianIds: techLists.technicianIds,
+				technicianNames: techLists.technicianNames,
+				technicianEmails: techLists.technicianEmails,
+			};
+
+			// If picked from Wachtrij (isQueued), schedule it onto activeDay at the current time
+			const startAtDate = new Date(activeDay);
+			startAtDate.setHours(now.getHours(), now.getMinutes(), 0, 0);
+			const durMins = ev.estimatedDurationMinutes && ev.estimatedDurationMinutes > 0 ? ev.estimatedDurationMinutes : 60;
+			const endAtDate = new Date(startAtDate.getTime() + durMins * 60000);
+			const nextStartAt = ev.isQueued ? startAtDate.toISOString() : ev.startAt;
+			const nextEndAt = ev.isQueued ? endAtDate.toISOString() : ev.endAt;
+
+			let updatedEvent: StudioCalendarEvent = {
+				...ev,
+				isQueued: false,
+				isAllDay: false,
+				hasSpecificTime: true,
+				startAt: nextStartAt,
+				endAt: nextEndAt,
+				eventType: 'werkbon',
+				werkbon: nextWerkbon,
+			};
+
+			try {
+				const saved = await updateCalendarItem(
+					{
+						eventId: ev.id,
+						graphEventId: ev.graphEventId,
+						userId,
+						startAt: nextStartAt,
+						endAt: nextEndAt,
+						isQueued: false,
+						isAllDay: false,
+						hasSpecificTime: true,
+						eventType: 'werkbon',
+						syncToOutlook: false,
+						werkbon: nextWerkbon,
+						eventSnapshot: updatedEvent,
+					},
+					domain
+				);
+				if (saved) updatedEvent = { ...saved, isQueued: false };
+			} catch {}
+
+			const timer: ActiveWerkbonTimer = {
+				eventId: updatedEvent.id,
+				graphEventId: updatedEvent.graphEventId,
+				subject: updatedEvent.subject,
+				werkbonCode: updatedEvent.werkbon?.code || ev.werkbon?.code,
+				dossierId: linked?.dossierId,
+				dossierName: linked ? `${linked.dossierCode} · ${linked.dossierName}` : undefined,
+				locationAddress: effectiveLoc || undefined,
+				travelPhase: 'outbound',
+				outboundTravelMinutes: officeEst?.durationMinutes || undefined,
+				startedAtMs: nowMs,
+				priorWorkedHours: Number(updatedEvent.werkbon?.workedHours || ev.werkbon?.workedHours || 0),
+				priorMaterials: updatedEvent.werkbon?.materials || ev.werkbon?.materials || '',
+				distanceKm: updatedEvent.werkbon?.distanceKm || resolvedDistKm,
+				technicianIds: updatedEvent.werkbon?.technicianIds || techLists.technicianIds,
+				technicianNames: updatedEvent.werkbon?.technicianNames || techLists.technicianNames,
+				technicianEmails: updatedEvent.werkbon?.technicianEmails || techLists.technicianEmails,
+			};
+
+			void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+			onStartTimer(timer, updatedEvent);
+			onClose();
+		} catch (err: any) {
+			setErrorMsg(err?.message || 'Kon werkbon niet starten.');
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	const handleCreateAndStartNewBon = async () => {
+		const cleanTitle = newSubject.trim() || (selectedDossier ? `Werkbon ${selectedDossier.name}` : '');
+		if (!cleanTitle) {
+			setErrorMsg('Geef een omschrijving in of kies een dossier.');
+			return;
+		}
+		setBusy(true);
+		setErrorMsg(null);
+		try {
+			const now = new Date();
+			const startAt = new Date(activeDay);
+			startAt.setHours(now.getHours(), now.getMinutes(), 0, 0);
+			const endAt = new Date(startAt.getTime() + 60 * 60 * 1000);
+			const effectiveAddr = selectedProject?.dossierAddress || selectedDossier?.address || '';
+			const officeEst = effectiveAddr ? await getOfficeDrivingEstimateToAddress(effectiveAddr) : null;
+			const techLists = resolveActiveTechLists();
+
+			const created = await createCalendarItem(
+				{
+					userId,
+					subject: cleanTitle,
+					eventType: 'werkbon',
+					location: effectiveAddr,
+					startAt: startAt.toISOString(),
+					endAt: endAt.toISOString(),
+					isAllDay: false,
+					hasSpecificTime: true,
+					isQueued: false,
+					syncToOutlook: false,
+					dossierId: selectedDossierId || undefined,
+					projectId: selectedProjectId || selectedDossier?.projects?.[0]?.id || undefined,
+					isWerkbon: true,
+					werkbon: {
+						isWerkbon: true,
+						status: 'in_progress',
+						workedHours: 0,
+						distanceKm: officeEst?.distanceKm,
+						outboundTravelMinutes: officeEst?.durationMinutes,
+						driverId: techLists.technicianIds[0],
+						driverName: techLists.technicianNames[0],
+						technicianIds: techLists.technicianIds,
+						technicianNames: techLists.technicianNames,
+						technicianEmails: techLists.technicianEmails,
+					},
+				},
+				domain
+			);
+
+			const timer: ActiveWerkbonTimer = {
+				eventId: created.id,
+				graphEventId: created.graphEventId,
+				subject: created.subject || cleanTitle,
+				werkbonCode: created.werkbon?.code,
+				dossierId: selectedDossier?.id,
+				dossierName: selectedDossier ? `${selectedDossier.dossierCode} · ${selectedDossier.name}` : undefined,
+				locationAddress: effectiveAddr || undefined,
+				travelPhase: 'outbound',
+				outboundTravelMinutes: officeEst?.durationMinutes || undefined,
+				startedAtMs: Date.now(),
+				priorWorkedHours: 0,
+				priorMaterials: '',
+				distanceKm: created.werkbon?.distanceKm || officeEst?.distanceKm,
+				technicianIds: created.werkbon?.technicianIds || techLists.technicianIds,
+				technicianNames: created.werkbon?.technicianNames || techLists.technicianNames,
+				technicianEmails: created.werkbon?.technicianEmails || techLists.technicianEmails,
+			};
+
+			void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+			onStartTimer(timer, created);
+			onClose();
+		} catch (err: any) {
+			setErrorMsg(err?.message || 'Aanmaken van werkbon mislukt.');
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	const dayLabel = activeDay.toLocaleDateString('nl-BE', { weekday: 'short', day: 'numeric', month: 'short' });
+	const activeTechIdsList = selectedTechIds.length > 0 ? selectedTechIds : currentSelfMember ? [currentSelfMember.id] : [];
+
+	return (
+		<Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+			<View style={styles.backdrop}>
+				<View style={[styles.sheet, { backgroundColor: theme.foreground, borderColor: theme.border }]}>
+					<View style={styles.sheetHeader}>
+						<View style={{ flex: 1 }}>
+							<Text style={[styles.sheetTitle, { color: theme.text }]}>Werkbon starten</Text>
+							<Text style={[styles.sheetSub, { color: theme.textMuted }]}>Kies een bon van {dayLabel} of maak direct een nieuwe bon</Text>
+						</View>
+						<TouchableOpacity activeOpacity={0.8} onPress={onClose} style={[styles.closeBtn, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+							<X size={16} color={theme.text} strokeWidth={2.2} />
+						</TouchableOpacity>
+					</View>
+
+					<View style={[styles.currentUserAddrBanner, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+						<MapPin size={13} color={theme.accent} strokeWidth={2.2} />
+						<Text style={[styles.currentUserAddrText, { color: theme.text }]} numberOfLines={1}>
+							Huidig adres: <Text style={{ color: theme.textMuted, fontWeight: '600' }}>{currentUserAddress || 'Locatie bepalen...'}</Text>
+						</Text>
+					</View>
+
+					{errorMsg && <Text style={[styles.errorText, { color: theme.accentRed }]}>{errorMsg}</Text>}
+
+					<ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+						{/* Team Selector: 1e persoon = Chauffeur, + Andere mee op de bon zetten */}
+						{teamMembers.length > 0 && (
+							<View style={[styles.createBox, { backgroundColor: theme.card, borderColor: theme.border, padding: 12, gap: 8 }]}>
+								<Text style={[styles.sectionLabel, { color: theme.textMuted }]}>Techniekers op bon (1e persoon = Chauffeur)</Text>
+								<View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+									{activeTechIdsList.map((tid, idx) => {
+										const m = teamMembers.find((tm) => tm.id === tid);
+										const shortName = m ? m.name.replace(/\b(?:crea[\s-]*accent|bvba|bv)\b/gi, '').trim() || m.name : currentUserName || tid;
+										const isDriver = idx === 0;
+										return (
+											<TouchableOpacity
+												key={`active-${tid}`}
+												activeOpacity={0.8}
+												onPress={() => {
+													if (!isDriver) {
+														void Haptics.selectionAsync().catch(() => {});
+														setSelectedTechIds((prev) => prev.filter((id) => id !== tid));
+													}
+												}}
+												style={{
+													flexDirection: 'row',
+													alignItems: 'center',
+													gap: 5,
+													paddingHorizontal: 10,
+													paddingVertical: 6,
+													borderRadius: 9,
+													backgroundColor: isDriver ? theme.accent : theme.accentSoft,
+													borderWidth: 1,
+													borderColor: theme.accent,
+												}}
+											>
+												{isDriver && <Car size={11} color={theme.accentOnPrimary} strokeWidth={2.3} />}
+												<Text style={{ fontSize: 11, fontWeight: '800', color: isDriver ? theme.accentOnPrimary : theme.accent }}>
+													{isDriver ? `1 · ${shortName} (Chauffeur)` : `${idx + 1} · ${shortName}`}
+												</Text>
+												{!isDriver && <X size={11} color={theme.accent} strokeWidth={2.4} />}
+											</TouchableOpacity>
+										);
+									})}
+								</View>
+
+								{teamMembers.length > activeTechIdsList.length && (
+									<ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, paddingTop: 2 }}>
+										{teamMembers
+											.filter((m) => !activeTechIdsList.includes(m.id))
+											.map((col) => {
+												const shortName = col.name.replace(/\b(?:crea[\s-]*accent|bvba|bv)\b/gi, '').trim() || col.name;
+												return (
+													<TouchableOpacity
+														key={`add-${col.id}`}
+														activeOpacity={0.8}
+														onPress={() => {
+															void Haptics.selectionAsync().catch(() => {});
+															setSelectedTechIds((prev) => {
+																const base = prev.length > 0 ? prev : currentSelfMember ? [currentSelfMember.id] : [];
+																return base.includes(col.id) ? base : [...base, col.id];
+															});
+														}}
+														style={{
+															flexDirection: 'row',
+															alignItems: 'center',
+															gap: 4,
+															paddingHorizontal: 9,
+															paddingVertical: 5,
+															borderRadius: 8,
+															backgroundColor: theme.recessed,
+															borderWidth: 1,
+															borderColor: theme.border,
+														}}
+													>
+														<Plus size={10} color={theme.accent} strokeWidth={2.5} />
+														<Text style={{ fontSize: 11, fontWeight: '700', color: theme.text }}>{shortName}</Text>
+													</TouchableOpacity>
+												);
+											})}
+									</ScrollView>
+								)}
+							</View>
+						)}
+
+						{/* Existing items on activeDay */}
+						{candidateEvents.length > 0 && (
+							<View style={styles.sectionBlock}>
+								<Text style={[styles.sectionLabel, { color: theme.textMuted }]}>Bonnen op {dayLabel}</Text>
+								{candidateEvents.map((ev) => {
+									const isWb = ev.eventType === 'werkbon' || Boolean(ev.werkbon?.isWerkbon);
+									const linked = ev.linkedTargets?.[0];
+									const driving = drivingByEventId?.[ev.id];
+									const timeStr = ev.isAllDay
+										? 'Hele dag'
+										: `${new Date(ev.startAt).toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit' })} – ${new Date(ev.endAt).toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit' })}`;
+
+									return (
+										<TouchableOpacity
+											key={ev.id}
+											activeOpacity={0.82}
+											disabled={busy}
+											onPress={() => void handleSelectExistingBon(ev)}
+											style={[
+												styles.bonOptionCard,
+												{
+													backgroundColor: theme.card,
+													borderColor: isWb ? theme.accentBorder : theme.border,
+												},
+											]}
+										>
+											<View style={{ flex: 1, gap: 2 }}>
+												<View style={styles.bonMetaRow}>
+													<Text style={[styles.bonTimeText, { color: theme.accent }]}>{timeStr}</Text>
+													{Boolean(ev.werkbon?.code) && <Text style={[styles.bonCodeText, { color: theme.textMuted }]}>{ev.werkbon?.code}</Text>}
+													{driving && (
+														<View style={styles.bonDriveInline}>
+															<Car size={11} color={theme.accent} strokeWidth={2.2} />
+															<Text style={[styles.bonTimeText, { color: theme.accent }]}>{driving.shortLabel}</Text>
+														</View>
+													)}
+												</View>
+												<Text style={[styles.bonTitleText, { color: theme.text }]} numberOfLines={1}>
+													{ev.subject}
+												</Text>
+												{linked && (
+													<Text style={[styles.bonDossierText, { color: theme.textMuted }]} numberOfLines={1}>
+														{linked.dossierCode} · {linked.dossierName}
+													</Text>
+												)}
+											</View>
+
+											<View style={[styles.startPillBtn, { backgroundColor: theme.accent }]}>
+												<Play size={12} color={theme.accentOnPrimary} strokeWidth={2.5} />
+												<Text style={[styles.startPillText, { color: theme.accentOnPrimary }]}>Start</Text>
+											</View>
+										</TouchableOpacity>
+									);
+								})}
+							</View>
+						)}
+
+						{/* Recommended from Wachtrij (especially when the day's agenda is empty) */}
+						{queuedTasks.length > 0 && (
+							<View style={styles.sectionBlock}>
+								<Text style={[styles.sectionLabel, { color: candidateEvents.length === 0 ? theme.accent : theme.textMuted }]}>
+									{candidateEvents.length === 0 ? `Agenda leeg — Aanbevolen uit je Wachtrij (${queuedTasks.length})` : `Uit je Wachtrij (${queuedTasks.length})`}
+								</Text>
+								{queuedTasks.map((ev) => {
+									const linked = ev.linkedTargets?.[0];
+									const driving = drivingByEventId?.[ev.id];
+									return (
+										<TouchableOpacity
+											key={ev.id}
+											activeOpacity={0.82}
+											disabled={busy}
+											onPress={() => void handleSelectExistingBon(ev)}
+											style={[
+												styles.bonOptionCard,
+												{
+													backgroundColor: theme.card,
+													borderColor: candidateEvents.length === 0 ? theme.accentBorder : theme.border,
+												},
+											]}
+										>
+											<View style={{ flex: 1, gap: 2 }}>
+												<View style={styles.bonMetaRow}>
+													<Text style={[styles.bonTimeText, { color: theme.accent }]}>Wachtrij</Text>
+													{driving && (
+														<View style={styles.bonDriveInline}>
+															<Car size={11} color={theme.accent} strokeWidth={2.2} />
+															<Text style={[styles.bonTimeText, { color: theme.accent }]}>{driving.shortLabel}</Text>
+														</View>
+													)}
+												</View>
+												<Text style={[styles.bonTitleText, { color: theme.text }]} numberOfLines={1}>
+													{ev.subject}
+												</Text>
+												{linked && (
+													<Text style={[styles.bonDossierText, { color: theme.textMuted }]} numberOfLines={1}>
+														{linked.dossierCode} · {linked.dossierName}
+													</Text>
+												)}
+											</View>
+
+											<View style={[styles.startPillBtn, { backgroundColor: theme.accent }]}>
+												<Play size={12} color={theme.accentOnPrimary} strokeWidth={2.5} />
+												<Text style={[styles.startPillText, { color: theme.accentOnPrimary }]}>Start</Text>
+											</View>
+										</TouchableOpacity>
+									);
+								})}
+							</View>
+						)}
+
+						{/* Toggle or Form to Create a New Werkbon On the Spot */}
+						{!showCreateNew ? (
+							<TouchableOpacity activeOpacity={0.85} onPress={() => setShowCreateNew(true)} style={[styles.newBonToggleBtn, { backgroundColor: theme.card, borderColor: theme.border }]}>
+								<Plus size={15} color={theme.accent} strokeWidth={2.4} />
+								<Text style={[styles.newBonToggleText, { color: theme.accent }]}>Nieuwe werkbon maken & starten</Text>
+							</TouchableOpacity>
+						) : (
+							<View style={[styles.createBox, { backgroundColor: theme.card, borderColor: theme.border }]}>
+								<Text style={[styles.sectionLabel, { color: theme.textMuted }]}>Nieuwe Cafca werkbon maken</Text>
+
+								<TouchableOpacity
+									activeOpacity={0.8}
+									onPress={() => {
+										setShowDossierPicker((v) => !v);
+										setShowProjectPicker(false);
+									}}
+									style={[styles.dossierSelectorBtn, { backgroundColor: theme.recessed, borderColor: selectedDossier ? theme.accentBorder : theme.border }]}
+								>
+									<View style={styles.inlineRow}>
+										<Folder size={14} color={selectedDossier ? theme.accent : theme.textMuted} strokeWidth={2.2} />
+										<Text style={[styles.dossierSelectorText, { color: selectedDossier ? theme.accent : theme.textMuted }]} numberOfLines={1}>
+											{selectedDossier
+												? `${selectedDossier.dossierCode} · ${selectedDossier.name}`
+												: selectedProject?.isStandaloneProject
+													? `Los project (${selectedProject.dossierName})`
+													: `Kies een Dossier (${realDossiers.length})...`}
+										</Text>
+									</View>
+									{showDossierPicker ? <ChevronUp size={15} color={theme.textMuted} /> : <ChevronDown size={15} color={theme.textMuted} />}
+								</TouchableOpacity>
+
+								{showDossierPicker && (
+									<View style={[styles.pickerList, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+										<TextInput
+											value={dossierSearch}
+											onChangeText={setDossierSearch}
+											placeholder={`Zoek in ${realDossiers.length} dossiers of klant...`}
+											placeholderTextColor={theme.textMuted}
+											style={[styles.input, { backgroundColor: theme.card, color: theme.text, borderColor: theme.border }]}
+										/>
+										<ScrollView
+											nestedScrollEnabled
+											style={{ maxHeight: 240 }}
+											onScroll={({ nativeEvent }) => {
+												const { layoutMeasurement, contentOffset, contentSize } = nativeEvent;
+												if (layoutMeasurement.height + contentOffset.y >= contentSize.height - 120 && dossierRenderLimit < filteredDossiers.length) {
+													setDossierRenderLimit((prev) => Math.min(filteredDossiers.length, prev + 100));
+												}
+											}}
+											scrollEventThrottle={100}
+										>
+											{filteredDossiers.slice(0, dossierRenderLimit).map((d) => {
+												const active = d.id === selectedDossierId;
+												return (
+													<TouchableOpacity
+														key={d.id}
+														activeOpacity={0.8}
+														onPress={() => {
+															setSelectedDossierId(d.id);
+															const dProjs = d.projects || [];
+															if (!dProjs.some((p) => p.id === selectedProjectId)) {
+																setSelectedProjectId(dProjs.length === 1 ? dProjs[0].id : '');
+															}
+															if (!newSubject.trim()) {
+																setNewSubject(`Werkbon ${d.name}`);
+															}
+															setShowDossierPicker(false);
+														}}
+														style={[styles.pickerItem, active && { backgroundColor: theme.accentSoft }]}
+													>
+														<Text style={[styles.pickerCode, { color: theme.accent }]}>{d.dossierCode}</Text>
+														<Text style={[styles.pickerName, { color: theme.text }]} numberOfLines={1}>
+															{d.name}
+														</Text>
+													</TouchableOpacity>
+												);
+											})}
+											{dossierRenderLimit < filteredDossiers.length && (
+												<TouchableOpacity
+													activeOpacity={0.8}
+													onPress={() => setDossierRenderLimit((prev) => Math.min(filteredDossiers.length, prev + 150))}
+													style={[styles.pickerItem, { justifyContent: 'center' }]}
+												>
+													<Text style={[styles.pickerCode, { color: theme.accent }]}>Toon meer dossiers ({filteredDossiers.length - dossierRenderLimit} resterend)</Text>
+												</TouchableOpacity>
+											)}
+										</ScrollView>
+									</View>
+								)}
+
+								<TouchableOpacity
+									activeOpacity={0.8}
+									onPress={() => {
+										setShowProjectPicker((v) => !v);
+										setShowDossierPicker(false);
+									}}
+									style={[styles.dossierSelectorBtn, { backgroundColor: theme.recessed, borderColor: selectedProject ? theme.accentBorder : theme.border }]}
+								>
+									<View style={styles.inlineRow}>
+										<Folder size={14} color={selectedProject ? theme.accent : theme.textMuted} strokeWidth={2.2} />
+										<Text style={[styles.dossierSelectorText, { color: selectedProject ? theme.accent : theme.textMuted }]} numberOfLines={1}>
+											{selectedProject
+												? `${selectedProject.projectCode || selectedProject.dossierCode} · ${selectedProject.name}`
+												: selectedDossier
+													? `Kies een Project binnen ${selectedDossier.dossierCode} (${filteredProjects.length})...`
+													: `Kies een Project (${allProjects.length})...`}
+										</Text>
+									</View>
+									{showProjectPicker ? <ChevronUp size={15} color={theme.textMuted} /> : <ChevronDown size={15} color={theme.textMuted} />}
+								</TouchableOpacity>
+
+								{showProjectPicker && (
+									<View style={[styles.pickerList, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+										<TextInput
+											value={projectSearch}
+											onChangeText={setProjectSearch}
+											placeholder={selectedDossier ? `Zoek project binnen ${selectedDossier.dossierCode}...` : `Zoek in ${allProjects.length} projecten...`}
+											placeholderTextColor={theme.textMuted}
+											style={[styles.input, { backgroundColor: theme.card, color: theme.text, borderColor: theme.border }]}
+										/>
+										<ScrollView
+											nestedScrollEnabled
+											style={{ maxHeight: 240 }}
+											onScroll={({ nativeEvent }) => {
+												const { layoutMeasurement, contentOffset, contentSize } = nativeEvent;
+												if (layoutMeasurement.height + contentOffset.y >= contentSize.height - 120 && projectRenderLimit < filteredProjects.length) {
+													setProjectRenderLimit((prev) => Math.min(filteredProjects.length, prev + 100));
+												}
+											}}
+											scrollEventThrottle={100}
+										>
+											{filteredProjects.slice(0, projectRenderLimit).map((p) => {
+												const active = p.id === selectedProjectId;
+												return (
+													<TouchableOpacity
+														key={p.id}
+														activeOpacity={0.8}
+														onPress={() => {
+															setSelectedProjectId(p.id);
+															if (selectedDossierId !== p.dossierId) {
+																setSelectedDossierId(p.dossierId);
+															}
+															if (!newSubject.trim()) {
+																setNewSubject(`Werkbon ${p.name}`);
+															}
+															setShowProjectPicker(false);
+														}}
+														style={[styles.pickerItem, active && { backgroundColor: theme.accentSoft }]}
+													>
+														<Text style={[styles.pickerCode, { color: theme.accent }]}>{p.projectCode || p.dossierCode}</Text>
+														<Text style={[styles.pickerName, { color: theme.text }]} numberOfLines={1}>
+															{p.name}
+															{!selectedDossier && p.dossierCode ? ` (${p.dossierCode})` : ''}
+														</Text>
+													</TouchableOpacity>
+												);
+											})}
+											{projectRenderLimit < filteredProjects.length && (
+												<TouchableOpacity
+													activeOpacity={0.8}
+													onPress={() => setProjectRenderLimit((prev) => Math.min(filteredProjects.length, prev + 150))}
+													style={[styles.pickerItem, { justifyContent: 'center' }]}
+												>
+													<Text style={[styles.pickerCode, { color: theme.accent }]}>Toon meer projecten ({filteredProjects.length - projectRenderLimit} resterend)</Text>
+												</TouchableOpacity>
+											)}
+										</ScrollView>
+									</View>
+								)}
+
+								<TextInput
+									value={newSubject}
+									onChangeText={setNewSubject}
+									placeholder="Omschrijving (bijv. Interventie / Uitvoering)"
+									placeholderTextColor={theme.textMuted}
+									style={[styles.input, { backgroundColor: theme.recessed, color: theme.text, borderColor: theme.border }]}
+								/>
+
+								<TouchableOpacity
+									activeOpacity={0.85}
+									disabled={busy}
+									onPress={() => void handleCreateAndStartNewBon()}
+									style={[styles.primaryStartBtn, { backgroundColor: theme.accent }]}
+								>
+									{busy ? (
+										<ActivityIndicator size="small" color={theme.accentOnPrimary} />
+									) : (
+										<>
+											<Play size={14} color={theme.accentOnPrimary} strokeWidth={2.5} />
+											<Text style={[styles.primaryStartText, { color: theme.accentOnPrimary }]}>Maak bon & Start</Text>
+										</>
+									)}
+								</TouchableOpacity>
+							</View>
+						)}
+					</ScrollView>
+				</View>
+			</View>
+		</Modal>
+	);
+}
+
+interface PauseWerkbonConfirmModalProps {
+	visible: boolean;
+	timer: ActiveWerkbonTimer | null;
+	theme: MobileThemePalette;
+	onClose: () => void;
+	onConfirmTogglePause: (updatedTimer: ActiveWerkbonTimer) => void;
+}
+
+export function PauseWerkbonConfirmModal({ visible, timer, theme, onClose, onConfirmTogglePause }: PauseWerkbonConfirmModalProps) {
+	if (!timer) return null;
+
+	const isCurrentlyPaused = Boolean(timer.isPaused);
+	const elapsedStr = formatElapsedTimer(timer);
+
+	const handleConfirm = () => {
+		const nextTimer = isCurrentlyPaused ? resumeActiveWerkbonTimer(timer) : pauseActiveWerkbonTimer(timer);
+		void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+		onConfirmTogglePause(nextTimer);
+		onClose();
+	};
+
+	return (
+		<Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+			<View style={styles.backdrop}>
+				<View style={[styles.sheet, { backgroundColor: theme.foreground, borderColor: theme.border }]}>
+					<View style={styles.sheetHeader}>
+						<View style={{ flex: 1 }}>
+							<Text style={[styles.sheetTitle, { color: theme.text }]}>{isCurrentlyPaused ? 'Werkbon hervatten?' : 'Werkbon pauzeren?'}</Text>
+							<Text style={[styles.sheetSub, { color: theme.textMuted }]} numberOfLines={1}>
+								{timer.werkbonCode ? `${timer.werkbonCode} · ` : ''}
+								{timer.subject} ({elapsedStr})
+							</Text>
+						</View>
+						<TouchableOpacity activeOpacity={0.8} onPress={onClose} style={[styles.closeBtn, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+							<X size={16} color={theme.text} strokeWidth={2.2} />
+						</TouchableOpacity>
+					</View>
+
+					<View style={[styles.createBox, { backgroundColor: theme.card, borderColor: theme.border }]}>
+						<Text style={[styles.confirmDescriptionText, { color: theme.text }]}>
+							{isCurrentlyPaused
+								? 'Bevestig dat je de timer voor deze werkbon weer wilt hervatten.'
+								: 'Bevestig dat je deze werkbon tijdelijk wilt pauzeren. Je reeds gepresteerde tijd blijft bewaard en de melding blijft zichtbaar.'}
+						</Text>
+
+						<View style={styles.confirmButtonsRow}>
+							<TouchableOpacity activeOpacity={0.85} onPress={onClose} style={[styles.secondaryCancelBtn, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+								<Text style={[styles.secondaryCancelText, { color: theme.text }]}>Annuleren</Text>
+							</TouchableOpacity>
+
+							<TouchableOpacity activeOpacity={0.85} onPress={handleConfirm} style={[styles.primaryConfirmBtn, { backgroundColor: theme.accent }]}>
+								{isCurrentlyPaused ? <Play size={13} color={theme.accentOnPrimary} strokeWidth={2.5} /> : <Pause size={13} color={theme.accentOnPrimary} strokeWidth={2.5} />}
+								<Text style={[styles.primaryStartText, { color: theme.accentOnPrimary }]}>{isCurrentlyPaused ? 'Bevestig & Hervat' : 'Bevestig & Pauzeer'}</Text>
+							</TouchableOpacity>
+						</View>
+					</View>
+				</View>
+			</View>
+		</Modal>
+	);
+}
+
+interface StopWerkbonModalProps {
+	visible: boolean;
+	timer: ActiveWerkbonTimer | null;
+	existingEvent: StudioCalendarEvent | null;
+	dossiers?: StudioDossierSummary[];
+	teamMembers?: StudioTeamMember[];
+	currentUserName?: string;
+	userId: string;
+	domain: string;
+	theme: MobileThemePalette;
+	onClose: () => void;
+	onStopped: (updatedEvent: StudioCalendarEvent) => void;
+}
+
+export function StopWerkbonModal({ visible, timer, existingEvent, dossiers = [], teamMembers = [], currentUserName = '', userId, domain, theme, onClose, onStopped }: StopWerkbonModalProps) {
+	const [hoursInput, setHoursInput] = useState('0.25');
+	const [distanceInput, setDistanceInput] = useState('');
+	const [selectedTechIds, setSelectedTechIds] = useState<string[]>([]);
+	const [materialsInput, setMaterialsInput] = useState('');
+	const [markCompleted, setMarkCompleted] = useState(false);
+	const [busy, setBusy] = useState(false);
+	const [currentUserAddress, setCurrentUserAddress] = useState<string>('');
+
+	useEffect(() => {
+		if (!visible) return;
+		let cancelled = false;
+		void getUserCurrentAddress(false).then((addr) => {
+			if (!cancelled && addr) setCurrentUserAddress(addr);
+		});
+		void getUserCurrentAddress(true).then((addr) => {
+			if (!cancelled && addr) setCurrentUserAddress(addr);
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [visible]);
+
+	const currentSelfMember = useMemo(() => {
+		const uidLower = (userId || '').trim().toLowerCase();
+		const unameLower = (currentUserName || '').trim().toLowerCase();
+		return (
+			teamMembers.find(
+				(m) =>
+					(uidLower && (m.id.toLowerCase() === uidLower || (m.email && m.email.toLowerCase() === uidLower))) ||
+					(unameLower && m.name.toLowerCase() === unameLower) ||
+					Boolean(m.isCurrentUser)
+			) || teamMembers[0]
+		);
+	}, [teamMembers, userId, currentUserName]);
+
+	useEffect(() => {
+		if (visible && timer) {
+			const elapsedMs = getTimerElapsedMs(timer);
+			const elapsedHrs = Math.max(0.25, Math.round((elapsedMs / 3600000) * 4) / 4);
+			const totalHrs = Math.round((timer.priorWorkedHours + elapsedHrs) * 4) / 4;
+			setHoursInput(String(totalHrs));
+			setMaterialsInput(timer.priorMaterials || existingEvent?.werkbon?.materials || '');
+			// Werkbon completion must always be checked off manually by the technician
+			setMarkCompleted(Boolean(existingEvent?.isCompleted));
+
+			const priorDist = Number(timer.distanceKm || existingEvent?.werkbon?.distanceKm || 0);
+			setDistanceInput(priorDist > 0 ? String(priorDist) : '');
+
+			// Auto-compute distance from office (Kerkstraat 2, 's-Gravenwezel) to werkbon location if not already known
+			if (!(priorDist > 0) && existingEvent) {
+				const effLoc = getEffectiveEventLocation(existingEvent, dossiers);
+				if (effLoc) {
+					void getOfficeDrivingEstimateToAddress(effLoc).then((est) => {
+						if (est && est.distanceKm > 0) {
+							setDistanceInput((prev) => (prev ? prev : String(est.distanceKm)));
+						}
+					});
+				}
+			}
+
+			const rawIds = timer.technicianIds?.length ? timer.technicianIds : existingEvent?.werkbon?.technicianIds || [];
+			const rawNames = timer.technicianNames?.length ? timer.technicianNames : existingEvent?.werkbon?.technicianNames || [];
+			const resolvedIds: string[] = [];
+			const slotCount = Math.max(rawIds.length, rawNames.length);
+			for (let i = 0; i < slotCount; i++) {
+				const rid = String(rawIds[i] || '').trim();
+				const rname = String(rawNames[i] || '')
+					.trim()
+					.toLowerCase();
+				const rfirst = rname.split(/\s+/)[0] || '';
+				const matched = teamMembers.find((m) => {
+					if (rid && m.id === rid) return true;
+					if (rname) {
+						const mLow = m.name.toLowerCase();
+						const mFirst = mLow.split(/\s+/)[0] || '';
+						if (mLow === rname || (rfirst.length >= 3 && mFirst === rfirst)) return true;
+					}
+					return false;
+				});
+				const idToUse = matched?.id || rid;
+				if (idToUse && !resolvedIds.includes(idToUse)) {
+					resolvedIds.push(idToUse);
+				}
+			}
+			if (resolvedIds.length === 0 && currentSelfMember) {
+				resolvedIds.push(currentSelfMember.id);
+			}
+			setSelectedTechIds(resolvedIds);
+		}
+	}, [visible, timer, existingEvent, dossiers, teamMembers, currentSelfMember]);
+
+	if (!timer) return null;
+
+	const activeTechIdsList = selectedTechIds.length > 0 ? selectedTechIds : currentSelfMember ? [currentSelfMember.id] : [];
+
+	const handleConfirmStop = async () => {
+		setBusy(true);
+		try {
+			const workedHours = Math.max(0, Number(hoursInput.replace(',', '.')) || 0.25);
+			const distanceKm = Math.max(0, Number(String(distanceInput || '').replace(',', '.')) || Number(timer.distanceKm || existingEvent?.werkbon?.distanceKm || 0));
+			const resolvedMembers = activeTechIdsList.map((id) => teamMembers.find((m) => m.id === id)).filter(Boolean) as StudioTeamMember[];
+			const techIds = resolvedMembers.length > 0 ? resolvedMembers.map((m) => m.id) : activeTechIdsList;
+			const techNames = resolvedMembers.length > 0 ? resolvedMembers.map((m) => m.name) : timer.technicianNames?.length ? timer.technicianNames : currentUserName ? [currentUserName] : [];
+			const techEmails = resolvedMembers.length > 0 ? resolvedMembers.map((m) => m.email || '') : timer.technicianEmails || [];
+
+			const nowIso = new Date().toISOString();
+			const startIso = existingEvent?.startAt || new Date(timer.startedAtMs).toISOString();
+			const endIso = new Date(existingEvent?.startAt || timer.startedAtMs).getTime() < Date.now() ? nowIso : existingEvent?.endAt || nowIso;
+
+			const nextWerkbon = {
+				...(existingEvent?.werkbon || {}),
+				isWerkbon: true,
+				code: timer.werkbonCode || existingEvent?.werkbon?.code,
+				status: markCompleted ? 'signed' : 'in_progress',
+				workedHours,
+				distanceKm: distanceKm > 0 ? distanceKm : undefined,
+				outboundTravelMinutes: timer.outboundTravelMinutes || existingEvent?.werkbon?.outboundTravelMinutes,
+				returnTravelMinutes: timer.returnTravelMinutes || existingEvent?.werkbon?.returnTravelMinutes,
+				travelPhase: timer.travelPhase || existingEvent?.werkbon?.travelPhase,
+				arrivedOnSiteAt: timer.arrivedOnSiteAtMs ? new Date(timer.arrivedOnSiteAtMs).toISOString() : existingEvent?.werkbon?.arrivedOnSiteAt,
+				returnTripStartedAt: timer.returnTripStartedAtMs ? new Date(timer.returnTripStartedAtMs).toISOString() : existingEvent?.werkbon?.returnTripStartedAt,
+				travelMemo: timer.travelMemo || existingEvent?.werkbon?.travelMemo,
+				driverId: techIds[0],
+				driverName: techNames[0],
+				technicianIds: techIds,
+				technicianNames: techNames,
+				technicianEmails: techEmails,
+				materials: materialsInput.trim(),
+			};
+
+			const optimistic: StudioCalendarEvent = {
+				...(existingEvent || {
+					id: timer.eventId,
+					subject: timer.subject,
+					startAt: startIso,
+					endAt: endIso,
+				}),
+				eventType: 'werkbon',
+				endAt: endIso,
+				isCompleted: markCompleted,
+				werkbon: nextWerkbon,
+			};
+
+			try {
+				const saved = await updateCalendarItem(
+					{
+						eventId: timer.eventId,
+						graphEventId: timer.graphEventId,
+						userId,
+						eventType: 'werkbon',
+						endAt: endIso,
+						isCompleted: markCompleted,
+						syncToOutlook: false,
+						werkbon: nextWerkbon,
+						eventSnapshot: optimistic,
+					},
+					domain
+				);
+				if (saved) {
+					onStopped(saved);
+				} else {
+					onStopped(optimistic);
+				}
+			} catch {
+				onStopped(optimistic);
+			}
+
+			void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+			onClose();
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	const elapsedStr = formatElapsedTimer(timer);
+
+	return (
+		<Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+			<View style={styles.backdrop}>
+				<View style={[styles.sheet, { backgroundColor: theme.foreground, borderColor: theme.border }]}>
+					<View style={styles.sheetHeader}>
+						<View style={{ flex: 1 }}>
+							<Text style={[styles.sheetTitle, { color: theme.text }]}>Werkbon stoppen?</Text>
+							<Text style={[styles.sheetSub, { color: theme.textMuted }]} numberOfLines={1}>
+								Bevestig het stoppen van {timer.werkbonCode ? `${timer.werkbonCode} · ` : ''}
+								{timer.subject} ({elapsedStr})
+							</Text>
+						</View>
+						<TouchableOpacity activeOpacity={0.8} onPress={onClose} style={[styles.closeBtn, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+							<X size={16} color={theme.text} strokeWidth={2.2} />
+						</TouchableOpacity>
+					</View>
+
+					<View style={[styles.currentUserAddrBanner, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+						<MapPin size={13} color={theme.accent} strokeWidth={2.2} />
+						<Text style={[styles.currentUserAddrText, { color: theme.text }]} numberOfLines={1}>
+							Huidig adres: <Text style={{ color: theme.textMuted, fontWeight: '600' }}>{currentUserAddress || 'Locatie bepalen...'}</Text>
+						</Text>
+					</View>
+
+					<ScrollView contentContainerStyle={{ gap: 10 }} showsVerticalScrollIndicator={false}>
+						<View style={[styles.createBox, { backgroundColor: theme.card, borderColor: theme.border }]}>
+							<View style={{ flexDirection: 'row', gap: 10 }}>
+								<View style={{ flex: 1, gap: 6 }}>
+									<Text style={[styles.sectionLabel, { color: theme.textMuted }]}>Gepresteerde uren (Cafca)</Text>
+									<TextInput
+										value={hoursInput}
+										onChangeText={setHoursInput}
+										keyboardType="numeric"
+										placeholder="1.5"
+										placeholderTextColor={theme.textMuted}
+										style={[styles.input, { backgroundColor: theme.recessed, color: theme.text, borderColor: theme.border }]}
+									/>
+								</View>
+
+								<View style={{ flex: 1, gap: 6 }}>
+									<Text style={[styles.sectionLabel, { color: theme.textMuted }]}>KM (Kantoor → Locatie)</Text>
+									<TextInput
+										value={distanceInput}
+										onChangeText={setDistanceInput}
+										keyboardType="numeric"
+										placeholder="Auto km"
+										placeholderTextColor={theme.textMuted}
+										style={[styles.input, { backgroundColor: theme.recessed, color: theme.text, borderColor: theme.border }]}
+									/>
+								</View>
+							</View>
+
+							{teamMembers.length > 0 && (
+								<View style={{ gap: 6 }}>
+									<Text style={[styles.sectionLabel, { color: theme.textMuted }]}>Techniekers op bon (1e = Chauffeur)</Text>
+									<View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+										{activeTechIdsList.map((tid, idx) => {
+											const m = teamMembers.find((tm) => tm.id === tid);
+											const shortName = m ? m.name.replace(/\b(?:crea[\s-]*accent|bvba|bv)\b/gi, '').trim() || m.name : currentUserName || tid;
+											const isDriver = idx === 0;
+											return (
+												<TouchableOpacity
+													key={`stop-active-${tid}`}
+													activeOpacity={0.8}
+													onPress={() => {
+														if (!isDriver) {
+															void Haptics.selectionAsync().catch(() => {});
+															setSelectedTechIds((prev) => prev.filter((id) => id !== tid));
+														}
+													}}
+													style={{
+														flexDirection: 'row',
+														alignItems: 'center',
+														gap: 5,
+														paddingHorizontal: 10,
+														paddingVertical: 6,
+														borderRadius: 9,
+														backgroundColor: isDriver ? theme.accent : theme.accentSoft,
+														borderWidth: 1,
+														borderColor: theme.accent,
+													}}
+												>
+													{isDriver && <Car size={11} color={theme.accentOnPrimary} strokeWidth={2.3} />}
+													<Text style={{ fontSize: 11, fontWeight: '800', color: isDriver ? theme.accentOnPrimary : theme.accent }}>
+														{isDriver ? `1 · ${shortName} (Chauffeur)` : `${idx + 1} · ${shortName}`}
+													</Text>
+													{!isDriver && <X size={11} color={theme.accent} strokeWidth={2.4} />}
+												</TouchableOpacity>
+											);
+										})}
+									</View>
+
+									{teamMembers.length > activeTechIdsList.length && (
+										<ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, paddingTop: 2 }}>
+											{teamMembers
+												.filter((m) => !activeTechIdsList.includes(m.id))
+												.map((col) => {
+													const shortName = col.name.replace(/\b(?:crea[\s-]*accent|bvba|bv)\b/gi, '').trim() || col.name;
+													return (
+														<TouchableOpacity
+															key={`stop-add-${col.id}`}
+															activeOpacity={0.8}
+															onPress={() => {
+																void Haptics.selectionAsync().catch(() => {});
+																setSelectedTechIds((prev) => {
+																	const base = prev.length > 0 ? prev : currentSelfMember ? [currentSelfMember.id] : [];
+																	return base.includes(col.id) ? base : [...base, col.id];
+																});
+															}}
+															style={{
+																flexDirection: 'row',
+																alignItems: 'center',
+																gap: 4,
+																paddingHorizontal: 9,
+																paddingVertical: 5,
+																borderRadius: 8,
+																backgroundColor: theme.recessed,
+																borderWidth: 1,
+																borderColor: theme.border,
+															}}
+														>
+															<Plus size={10} color={theme.accent} strokeWidth={2.5} />
+															<Text style={{ fontSize: 11, fontWeight: '700', color: theme.text }}>{shortName}</Text>
+														</TouchableOpacity>
+													);
+												})}
+										</ScrollView>
+									)}
+								</View>
+							)}
+
+							<Text style={[styles.sectionLabel, { color: theme.textMuted }]}>Gebruikte materialen / notitie (optioneel)</Text>
+							<TextInput
+								value={materialsInput}
+								onChangeText={setMaterialsInput}
+								placeholder="Bijv. materialen of korte werfnotitie..."
+								placeholderTextColor={theme.textMuted}
+								multiline
+								style={[styles.input, styles.textArea, { backgroundColor: theme.recessed, color: theme.text, borderColor: theme.border }]}
+							/>
+
+							<TouchableOpacity
+								activeOpacity={0.85}
+								onPress={() => {
+									void Haptics.selectionAsync().catch(() => {});
+									setMarkCompleted((v) => !v);
+								}}
+								style={{
+									flexDirection: 'row',
+									alignItems: 'center',
+									gap: 10,
+									padding: 12,
+									borderRadius: 11,
+									borderWidth: 1.5,
+									backgroundColor: markCompleted ? theme.accentSoft : theme.recessed,
+									borderColor: markCompleted ? theme.accent : theme.border,
+								}}
+							>
+								<View
+									style={{
+										width: 22,
+										height: 22,
+										borderRadius: 6,
+										borderWidth: 1.8,
+										backgroundColor: markCompleted ? theme.accent : 'transparent',
+										borderColor: markCompleted ? theme.accent : theme.textMuted,
+										alignItems: 'center',
+										justifyContent: 'center',
+									}}
+								>
+									{markCompleted && <Check size={14} color={theme.accentOnPrimary} strokeWidth={2.8} />}
+								</View>
+								<View style={{ flex: 1 }}>
+									<Text style={{ fontSize: 13, fontWeight: '800', color: theme.text }}>Handmatig afvinken: Werf is correct uitgevoerd</Text>
+									<Text style={{ fontSize: 11, fontWeight: '500', color: theme.textMuted, marginTop: 1 }}>
+										{markCompleted
+											? 'Werkbon wordt als volledig & correct uitgevoerd afgevinkt in Studio & Cafca.'
+											: 'Laat uitgevinkt als de werf nog niet volledig afgerond is (enkel uren & rijtijd opslaan).'}
+									</Text>
+								</View>
+							</TouchableOpacity>
+
+							<View style={styles.confirmButtonsRow}>
+								<TouchableOpacity
+									activeOpacity={0.85}
+									disabled={busy}
+									onPress={onClose}
+									style={[styles.secondaryCancelBtn, { backgroundColor: theme.recessed, borderColor: theme.border }]}
+								>
+									<Text style={[styles.secondaryCancelText, { color: theme.text }]}>Annuleren</Text>
+								</TouchableOpacity>
+
+								<TouchableOpacity activeOpacity={0.85} disabled={busy} onPress={() => void handleConfirmStop()} style={[styles.primaryConfirmBtn, { backgroundColor: theme.accent }]}>
+									{busy ? (
+										<ActivityIndicator size="small" color={theme.accentOnPrimary} />
+									) : (
+										<>
+											<Square size={13} color={theme.accentOnPrimary} strokeWidth={2.5} />
+											<Text style={[styles.primaryStartText, { color: theme.accentOnPrimary }]}>Bevestig & Stop</Text>
+										</>
+									)}
+								</TouchableOpacity>
+							</View>
+						</View>
+					</ScrollView>
+				</View>
+			</View>
+		</Modal>
+	);
+}
+
+interface EasyParkBottomSessionBarProps {
+	timer: ActiveWerkbonTimer;
+	nowMs: number;
+	theme: MobileThemePalette;
+	onOpenSheet: () => void;
+	onRequestPause: () => void;
+	onRequestStop: () => void;
+}
+
+export function EasyParkBottomSessionBar({ timer, nowMs, theme, onOpenSheet, onRequestPause, onRequestStop }: EasyParkBottomSessionBarProps) {
+	const elapsedHms = formatElapsedTimerHMS(timer, nowMs);
+	const codeBadge = timer.werkbonCode || 'WERKBON';
+	const contextLabel = timer.dossierName ? timer.dossierName.split('·')[0].trim() : '';
+	const isPaused = Boolean(timer.isPaused);
+	const statusColor = isPaused ? theme.accentOrange : theme.accent;
+
+	const phaseTag = useMemo(() => {
+		if (timer.travelPhase === 'return_trip') return 'Terugrit actief';
+		if (timer.travelPhase === 'on_site') {
+			if (timer.offSiteSinceCandidateMs) {
+				const minsOff = Math.min(3, Math.floor(Math.max(0, nowMs - timer.offSiteSinceCandidateMs) / 60000));
+				return `Vertrek (${minsOff}/3m)`;
+			}
+			return 'Op werf';
+		}
+		if (timer.onSiteSinceCandidateMs) {
+			const minsOn = Math.min(3, Math.floor(Math.max(0, nowMs - timer.onSiteSinceCandidateMs) / 60000));
+			return `Op locatie (${minsOn}/3m)`;
+		}
+		return 'Sessie actief';
+	}, [timer.travelPhase, timer.onSiteSinceCandidateMs, timer.offSiteSinceCandidateMs, nowMs]);
+
+	return (
+		<View pointerEvents="box-none" style={styles.floatingSessionWrap}>
+			<TouchableOpacity
+				activeOpacity={0.92}
+				onPress={() => {
+					void Haptics.selectionAsync().catch(() => {});
+					onOpenSheet();
+				}}
+				style={[
+					styles.easyParkCard,
+					{
+						backgroundColor: theme.foreground,
+						borderColor: isPaused ? theme.accentOrange : theme.accentBorder,
+					},
+				]}
+			>
+				{/* Left: Code Pill + Status + Subject + Timer */}
+				<View style={styles.floatingLeftMain}>
+					<View style={styles.floatingMetaTopRow}>
+						<View style={[styles.easyParkCodeBadge, { backgroundColor: isPaused ? theme.recessed : theme.accentSoft, borderColor: statusColor }]}>
+							<View style={[styles.easyParkLiveDot, { backgroundColor: statusColor }]} />
+							<Text style={[styles.easyParkCodeBadgeText, { color: statusColor }]}>{codeBadge}</Text>
+						</View>
+						<Text style={[styles.floatingPhaseText, { color: isPaused ? theme.accentOrange : theme.textMuted }]} numberOfLines={1}>
+							{isPaused ? 'Gepauzeerd' : phaseTag}
+							{contextLabel ? ` · ${contextLabel}` : ''}
+						</Text>
+					</View>
+
+					<View style={styles.floatingTitleTimerRow}>
+						<Text style={[styles.easyParkBigTimer, { color: theme.text }]}>{elapsedHms}</Text>
+						<Text style={[styles.easyParkSubSubject, { color: theme.textMuted }]} numberOfLines={1}>
+							{timer.subject}
+						</Text>
+					</View>
+				</View>
+
+				{/* Right: Studio Pause & Stop controls */}
+				<View style={styles.easyParkQuickActions}>
+					<TouchableOpacity
+						activeOpacity={0.85}
+						onPress={() => {
+							void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+							onRequestPause();
+						}}
+						style={[
+							styles.easyParkActionPill,
+							{
+								backgroundColor: theme.card,
+								borderColor: isPaused ? theme.accentOrange : theme.border,
+							},
+						]}
+					>
+						{isPaused ? <Play size={13} color={theme.accent} strokeWidth={2.5} /> : <Pause size={13} color={theme.text} strokeWidth={2.5} />}
+					</TouchableOpacity>
+
+					<TouchableOpacity
+						activeOpacity={0.85}
+						onPress={() => {
+							void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+							onRequestStop();
+						}}
+						style={[
+							styles.easyParkActionPill,
+							{
+								backgroundColor: theme.accent,
+								borderColor: theme.accent,
+								paddingHorizontal: 13,
+							},
+						]}
+					>
+						<Square size={12} color={theme.accentOnPrimary} strokeWidth={2.5} />
+						<Text style={[styles.easyParkActionPillText, { color: theme.accentOnPrimary }]}>Stop</Text>
+					</TouchableOpacity>
+				</View>
+			</TouchableOpacity>
+		</View>
+	);
+}
+
+interface ActiveWerkbonSessionModalProps {
+	visible: boolean;
+	timer: ActiveWerkbonTimer | null;
+	existingEvent: StudioCalendarEvent | null;
+	nowMs: number;
+	theme: MobileThemePalette;
+	onClose: () => void;
+	onRequestPause: () => void;
+	onRequestStop: () => void;
+	onConfirmOnSiteNow?: () => void;
+	onStartReturnTripNow?: () => void;
+}
+
+export function ActiveWerkbonSessionModal({
+	visible,
+	timer,
+	existingEvent,
+	nowMs,
+	theme,
+	onClose,
+	onRequestPause,
+	onRequestStop,
+	onConfirmOnSiteNow,
+	onStartReturnTripNow,
+}: ActiveWerkbonSessionModalProps) {
+	const [currentUserAddress, setCurrentUserAddress] = useState<string>('');
+
+	useEffect(() => {
+		if (!visible) return;
+		let cancelled = false;
+		const refreshAddress = () => {
+			void getUserCurrentAddress(false).then((addr) => {
+				if (!cancelled && addr) setCurrentUserAddress(addr);
+			});
+			void getUserCurrentAddress(true).then((addr) => {
+				if (!cancelled && addr) setCurrentUserAddress(addr);
+			});
+		};
+		refreshAddress();
+		const interval = setInterval(refreshAddress, 25000);
+		return () => {
+			cancelled = true;
+			clearInterval(interval);
+		};
+	}, [visible]);
+
+	// Calculate circular progress ratio (relative to planned appointment duration or 60-minute cycle)
+	const plannedDurationSec = useMemo(() => {
+		if (existingEvent?.startAt && existingEvent?.endAt) {
+			const diffSec = Math.round((new Date(existingEvent.endAt).getTime() - new Date(existingEvent.startAt).getTime()) / 1000);
+			if (diffSec >= 900 && diffSec <= 12 * 3600) return diffSec;
+		}
+		return 3600;
+	}, [existingEvent?.startAt, existingEvent?.endAt]);
+
+	const isPaused = Boolean(timer?.isPaused);
+
+	const plannedEndTimeLabel = useMemo(() => {
+		if (!timer) return 'Actieve sessie loopt';
+		if (isPaused) return 'Sessie tijdelijk gepauzeerd';
+		if (timer.travelPhase === 'return_trip') return 'Terugrit actief (werf verlaten >3-5 min)';
+		if (timer.travelPhase === 'on_site') return 'Op locatie (KM & rijtijd in bon geboekt)';
+		if (existingEvent?.endAt) {
+			const endDate = new Date(existingEvent.endAt);
+			if (!Number.isNaN(endDate.getTime())) {
+				return `Gepland tot ${endDate.toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit' })}`;
+			}
+		}
+		return 'Actieve sessie loopt';
+	}, [existingEvent?.endAt, isPaused, timer]);
+
+	if (!timer) return null;
+
+	const ringColor = isPaused ? theme.accentOrange : theme.accent;
+	const elapsedMs = getTimerElapsedMs(timer, nowMs);
+	const elapsedSec = Math.max(0, Math.floor(elapsedMs / 1000));
+	const ringTimerStr = formatElapsedTimer(timer, nowMs);
+	const fullTimerStr = formatElapsedTimerHMS(timer, nowMs);
+	const codeLabel = timer.werkbonCode || 'WERKBON';
+
+	const progressRatio = Math.min(1, Math.max(0.04, elapsedSec >= plannedDurationSec ? (elapsedSec % 3600 || 3600) / 3600 : elapsedSec / plannedDurationSec));
+	const ringSize = 224;
+	const strokeWidth = 7;
+	const radius = (ringSize - strokeWidth * 2) / 2;
+	const circumference = 2 * Math.PI * radius;
+	const strokeDashoffset = circumference * (1 - progressRatio);
+
+	const elapsedQuarterHrs = Math.max(0.25, Math.round((elapsedMs / 3600000) * 4) / 4);
+	const totalQuarterHrs = Math.round(((timer.priorWorkedHours || 0) + elapsedQuarterHrs) * 4) / 4;
+	const startClockLabel = new Date(timer.startedAtMs).toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit' });
+
+	return (
+		<Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+			<View style={styles.backdrop}>
+				<View style={[styles.sessionSheet, { backgroundColor: theme.foreground, borderColor: theme.border }]}>
+					{/* Top Header Row: Left Info/Clock circle, Center [WB] Code, Right X close */}
+					<View style={styles.sessionTopHeader}>
+						<View style={[styles.closeBtn, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+							<Clock size={15} color={theme.text} strokeWidth={2.2} />
+						</View>
+
+						<View style={styles.sessionCenterBadgeRow}>
+							<View style={[styles.sessionWbSquare, { backgroundColor: ringColor }]}>
+								<Text style={[styles.sessionWbSquareText, { color: isPaused ? '#ffffff' : theme.accentOnPrimary }]}>WB</Text>
+							</View>
+							<Text style={[styles.sessionZoneCodeText, { color: theme.text }]}>{codeLabel}</Text>
+						</View>
+
+						<TouchableOpacity activeOpacity={0.8} onPress={onClose} style={[styles.closeBtn, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+							<X size={16} color={theme.text} strokeWidth={2.2} />
+						</TouchableOpacity>
+					</View>
+
+					{/* Center Circular EasyPark Timer Ring */}
+					<View style={styles.ringSectionWrap}>
+						<View style={styles.ringContainer}>
+							<Svg width={ringSize} height={ringSize} viewBox={`0 0 ${ringSize} ${ringSize}`}>
+								<Circle cx={ringSize / 2} cy={ringSize / 2} r={radius} stroke={theme.border} strokeWidth={strokeWidth} fill="none" />
+								<Circle
+									cx={ringSize / 2}
+									cy={ringSize / 2}
+									r={radius}
+									stroke={ringColor}
+									strokeWidth={strokeWidth}
+									fill="none"
+									strokeDasharray={`${circumference} ${circumference}`}
+									strokeDashoffset={strokeDashoffset}
+									strokeLinecap="round"
+									transform={`rotate(-90 ${ringSize / 2} ${ringSize / 2})`}
+								/>
+							</Svg>
+							<View style={styles.ringCenterOverlay} pointerEvents="none">
+								<Text style={[styles.ringTimerDigits, { color: theme.text }]}>{ringTimerStr}</Text>
+								<Text style={[styles.ringSubtitleText, { color: isPaused ? theme.accentOrange : theme.textMuted }]}>{plannedEndTimeLabel}</Text>
+							</View>
+						</View>
+
+						<View style={[styles.currentUserAddrBanner, { backgroundColor: theme.recessed, borderColor: theme.border, marginTop: 6 }]}>
+							<MapPin size={13} color={theme.accent} strokeWidth={2.2} />
+							<Text style={[styles.currentUserAddrText, { color: theme.text }]} numberOfLines={1}>
+								Huidig adres: <Text style={{ color: theme.textMuted, fontWeight: '600' }}>{currentUserAddress || 'Locatie bepalen...'}</Text>
+							</Text>
+						</View>
+					</View>
+
+					{/* Primary Stop & Pause Action Buttons (matching EasyPark full-width CTA below circle) */}
+					<View style={styles.sessionButtonsStack}>
+						<TouchableOpacity
+							activeOpacity={0.88}
+							onPress={() => {
+								onClose();
+								onRequestStop();
+							}}
+							style={[styles.sessionPrimaryStopBtn, { backgroundColor: theme.accent }]}
+						>
+							<Text style={[styles.sessionPrimaryStopText, { color: theme.accentOnPrimary }]}>Stop</Text>
+						</TouchableOpacity>
+
+						<TouchableOpacity
+							activeOpacity={0.85}
+							onPress={() => {
+								onClose();
+								onRequestPause();
+							}}
+							style={[styles.sessionSecondaryPauseBtn, { backgroundColor: theme.recessed, borderColor: theme.border }]}
+						>
+							{isPaused ? <Play size={14} color={theme.accent} strokeWidth={2.4} /> : <Pause size={14} color={theme.text} strokeWidth={2.4} />}
+							<Text style={[styles.sessionSecondaryPauseText, { color: isPaused ? theme.accent : theme.text }]}>{isPaused ? 'Hervat sessie' : 'Pauzeer sessie'}</Text>
+						</TouchableOpacity>
+					</View>
+
+					{/* EasyPark 3-Row Grouped Details Card */}
+					<View style={[styles.sessionDetailsCard, { backgroundColor: theme.card, borderColor: theme.border }]}>
+						<View style={styles.sessionDetailRow}>
+							<View style={[styles.sessionDetailIconBox, { backgroundColor: theme.accentSoft }]}>
+								<Folder size={16} color={theme.accent} strokeWidth={2.2} />
+							</View>
+							<View style={{ flex: 1 }}>
+								<Text style={[styles.sessionDetailTitle, { color: theme.text }]} numberOfLines={1}>
+									{timer.subject}
+								</Text>
+								<Text style={[styles.sessionDetailSub, { color: theme.textMuted }]} numberOfLines={1}>
+									{timer.dossierName || 'Losse werkbon in Studio'}
+								</Text>
+							</View>
+						</View>
+
+						<View style={[styles.sessionDetailDivider, { backgroundColor: theme.border }]} />
+
+						<View style={styles.sessionDetailRow}>
+							<View style={[styles.sessionDetailIconBox, { backgroundColor: theme.accentSoft }]}>
+								<MapPin size={16} color={theme.accent} strokeWidth={2.2} />
+							</View>
+							<View style={{ flex: 1 }}>
+								<Text style={[styles.sessionDetailTitle, { color: theme.text }]} numberOfLines={1}>
+									Huidige locatie: {currentUserAddress || 'Locatie bepalen...'}
+								</Text>
+								<Text style={[styles.sessionDetailSub, { color: theme.textMuted }]} numberOfLines={1}>
+									Werfadres: {timer.locationAddress || existingEvent?.location || 'Geen specifiek werfadres opgegeven'}
+								</Text>
+							</View>
+						</View>
+
+						<View style={[styles.sessionDetailDivider, { backgroundColor: theme.border }]} />
+
+						<View style={styles.sessionDetailRow}>
+							<View style={[styles.sessionDetailIconBox, { backgroundColor: theme.accentSoft }]}>
+								<Clock size={16} color={theme.accent} strokeWidth={2.2} />
+							</View>
+							<View style={{ flex: 1 }}>
+								<Text style={[styles.sessionDetailTitle, { color: theme.text }]} numberOfLines={1}>
+									{totalQuarterHrs} u totaal ({fullTimerStr})
+								</Text>
+								<Text style={[styles.sessionDetailSub, { color: theme.textMuted }]} numberOfLines={1}>
+									Gestart om {startClockLabel} · Eerder geboekt: {timer.priorWorkedHours || 0} u
+								</Text>
+							</View>
+						</View>
+
+						<View style={[styles.sessionDetailDivider, { backgroundColor: theme.border }]} />
+
+						<View style={styles.sessionDetailRow}>
+							<View style={[styles.sessionDetailIconBox, { backgroundColor: theme.accentSoft }]}>
+								<Car size={16} color={theme.accent} strokeWidth={2.2} />
+							</View>
+							<View style={{ flex: 1, gap: 4 }}>
+								<Text style={[styles.sessionDetailTitle, { color: theme.text }]} numberOfLines={1}>
+									{timer.technicianNames?.length
+										? `Chauffeur: ${timer.technicianNames[0]}${timer.technicianNames.length > 1 ? ` + ${timer.technicianNames.slice(1).join(', ')}` : ''}`
+										: existingEvent?.werkbon?.technicianNames?.length
+											? `Chauffeur: ${existingEvent.werkbon.technicianNames[0]}${existingEvent.werkbon.technicianNames.length > 1 ? ` + ${existingEvent.werkbon.technicianNames.slice(1).join(', ')}` : ''}`
+											: codeLabel}
+								</Text>
+								<Text style={[styles.sessionDetailSub, { color: theme.textMuted }]} numberOfLines={2}>
+									{timer.travelMemo ||
+										[
+											timer.distanceKm || existingEvent?.werkbon?.distanceKm
+												? `Kantoor → werf: ${String(timer.distanceKm || existingEvent?.werkbon?.distanceKm).replace('.', ',')} km`
+												: '',
+											timer.outboundTravelMinutes ? `Rijtijd: ~${timer.outboundTravelMinutes} min` : '',
+											'Auto-GPS zet na 3-5 min op locatie KM & rijtijd in de bon',
+										]
+											.filter(Boolean)
+											.join(' · ')}
+								</Text>
+
+								{timer.travelPhase !== 'on_site' && timer.travelPhase !== 'return_trip' && onConfirmOnSiteNow && (
+									<TouchableOpacity
+										activeOpacity={0.85}
+										onPress={onConfirmOnSiteNow}
+										style={{
+											alignSelf: 'flex-start',
+											paddingHorizontal: 10,
+											paddingVertical: 5,
+											borderRadius: 8,
+											backgroundColor: theme.accentSoft,
+											borderWidth: 1,
+											borderColor: theme.accentBorder,
+											marginTop: 2,
+										}}
+									>
+										<Text style={{ fontSize: 11, fontWeight: '800', color: theme.accent }}>Nu op werf (zet KM & rijtijd in bon)</Text>
+									</TouchableOpacity>
+								)}
+
+								{timer.travelPhase === 'on_site' && onStartReturnTripNow && (
+									<TouchableOpacity
+										activeOpacity={0.85}
+										onPress={onStartReturnTripNow}
+										style={{
+											alignSelf: 'flex-start',
+											paddingHorizontal: 10,
+											paddingVertical: 5,
+											borderRadius: 8,
+											backgroundColor: theme.accentSoft,
+											borderWidth: 1,
+											borderColor: theme.accentBorder,
+											marginTop: 2,
+										}}
+									>
+										<Text style={{ fontSize: 11, fontWeight: '800', color: theme.accent }}>Start terugrit nu (verlaat werf)</Text>
+									</TouchableOpacity>
+								)}
+							</View>
+						</View>
+					</View>
+				</View>
+			</View>
+		</Modal>
+	);
+}
+
+const styles = StyleSheet.create({
+	backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end' },
+	sheet: { maxHeight: '85%', borderTopLeftRadius: 22, borderTopRightRadius: 22, borderWidth: 1, padding: 18, gap: 12 },
+	sheetHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
+	sheetTitle: { fontSize: 17, fontWeight: '800' },
+	sheetSub: { fontSize: 12, marginTop: 1 },
+	currentUserAddrBanner: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 7,
+		paddingHorizontal: 11,
+		paddingVertical: 7,
+		borderRadius: 10,
+		borderWidth: 1,
+	},
+	currentUserAddrText: {
+		flex: 1,
+		fontSize: 11,
+		fontWeight: '800',
+	},
+	closeBtn: { width: 32, height: 32, borderRadius: 16, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+	errorText: { fontSize: 12, fontWeight: '600' },
+	scrollContent: { gap: 12, paddingBottom: 16 },
+	sectionBlock: { gap: 8 },
+	sectionLabel: { fontSize: 11, fontWeight: '700' },
+	bonOptionCard: { flexDirection: 'row', alignItems: 'center', borderRadius: 12, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 10, gap: 10 },
+	bonMetaRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+	bonDriveInline: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+	bonTimeText: { fontSize: 11, fontWeight: '800' },
+	bonCodeText: { fontSize: 11, fontWeight: '600' },
+	bonTitleText: { fontSize: 13, fontWeight: '700' },
+	bonDossierText: { fontSize: 11 },
+	startPillBtn: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 11, paddingVertical: 7, borderRadius: 10 },
+	startPillText: { fontSize: 12, fontWeight: '800' },
+	newBonToggleBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderRadius: 12, borderWidth: 1, paddingVertical: 11 },
+	newBonToggleText: { fontSize: 12, fontWeight: '800' },
+	createBox: { borderRadius: 14, borderWidth: 1, padding: 14, gap: 10 },
+	input: { borderRadius: 10, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 9, fontSize: 13 },
+	textArea: { minHeight: 56 },
+	dossierSelectorBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderRadius: 10, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 10, gap: 8 },
+	inlineRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 },
+	dossierSelectorText: { fontSize: 12, fontWeight: '700', flex: 1 },
+	pickerList: { borderRadius: 10, borderWidth: 1, padding: 8, gap: 4, maxHeight: 190 },
+	pickerItem: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 7, paddingHorizontal: 8, borderRadius: 8 },
+	pickerCode: { fontSize: 11, fontWeight: '800' },
+	pickerName: { flex: 1, fontSize: 12, fontWeight: '600' },
+	primaryStartBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderRadius: 11, paddingVertical: 12, marginTop: 2 },
+	primaryStartText: { fontSize: 13, fontWeight: '800' },
+	statusRow: { flexDirection: 'row', gap: 8 },
+	statusBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, paddingVertical: 9, borderRadius: 10, borderWidth: 1 },
+	statusBtnText: { fontSize: 12, fontWeight: '700' },
+	confirmDescriptionText: { fontSize: 13, lineHeight: 19, fontWeight: '600' },
+	confirmButtonsRow: { flexDirection: 'row', gap: 8, marginTop: 4 },
+	secondaryCancelBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', borderRadius: 11, borderWidth: 1, paddingVertical: 11 },
+	secondaryCancelText: { fontSize: 13, fontWeight: '700' },
+	primaryConfirmBtn: { flex: 1.35, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderRadius: 11, paddingVertical: 11 },
+	floatingSessionWrap: {
+		position: 'absolute',
+		left: 12,
+		right: 12,
+		bottom: 12,
+		zIndex: 40,
+	},
+	easyParkCard: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		justifyContent: 'space-between',
+		borderRadius: 16,
+		borderWidth: 1,
+		paddingHorizontal: 14,
+		paddingVertical: 11,
+		gap: 10,
+		elevation: 6,
+		shadowColor: '#000',
+		shadowOffset: { width: 0, height: 3 },
+		shadowOpacity: 0.2,
+		shadowRadius: 6,
+	},
+	floatingLeftMain: {
+		flex: 1,
+		gap: 3,
+	},
+	floatingMetaTopRow: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 7,
+	},
+	floatingPhaseText: {
+		fontSize: 11,
+		fontWeight: '700',
+		flex: 1,
+	},
+	floatingTitleTimerRow: {
+		flexDirection: 'row',
+		alignItems: 'baseline',
+		gap: 8,
+	},
+	easyParkLiveDot: {
+		width: 6,
+		height: 6,
+		borderRadius: 3,
+	},
+	easyParkCodeBadge: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 5,
+		paddingHorizontal: 7,
+		paddingVertical: 2.5,
+		borderRadius: 6,
+		borderWidth: 1,
+	},
+	easyParkCodeBadgeText: {
+		fontSize: 10,
+		fontWeight: '800',
+	},
+	easyParkBigTimer: {
+		fontSize: 21,
+		fontWeight: '800',
+		letterSpacing: -0.4,
+	},
+	easyParkSubSubject: {
+		fontSize: 12,
+		fontWeight: '700',
+		flex: 1,
+	},
+	easyParkQuickActions: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 6,
+	},
+	easyParkActionPill: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		justifyContent: 'center',
+		gap: 5,
+		paddingHorizontal: 10,
+		height: 36,
+		borderRadius: 10,
+		borderWidth: 1,
+	},
+	easyParkActionPillText: {
+		fontSize: 12,
+		fontWeight: '800',
+	},
+	sessionSheet: {
+		borderTopLeftRadius: 26,
+		borderTopRightRadius: 26,
+		borderWidth: 1,
+		paddingHorizontal: 20,
+		paddingTop: 18,
+		paddingBottom: 24,
+		gap: 18,
+	},
+	sessionTopHeader: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		justifyContent: 'space-between',
+	},
+	sessionCenterBadgeRow: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 8,
+	},
+	sessionWbSquare: {
+		paddingHorizontal: 7,
+		height: 24,
+		borderRadius: 6,
+		alignItems: 'center',
+		justifyContent: 'center',
+	},
+	sessionWbSquareText: {
+		fontSize: 11,
+		fontWeight: '900',
+	},
+	sessionZoneCodeText: {
+		fontSize: 16,
+		fontWeight: '800',
+	},
+	ringSectionWrap: {
+		alignItems: 'center',
+		justifyContent: 'center',
+		paddingVertical: 4,
+	},
+	ringContainer: {
+		width: 224,
+		height: 224,
+		alignItems: 'center',
+		justifyContent: 'center',
+	},
+	ringCenterOverlay: {
+		position: 'absolute',
+		left: 0,
+		right: 0,
+		top: 0,
+		bottom: 0,
+		alignItems: 'center',
+		justifyContent: 'center',
+		paddingHorizontal: 24,
+	},
+	ringTimerDigits: {
+		fontSize: 42,
+		fontWeight: '800',
+		letterSpacing: -1,
+	},
+	ringSubtitleText: {
+		fontSize: 12,
+		fontWeight: '600',
+		marginTop: 4,
+		textAlign: 'center',
+	},
+	sessionButtonsStack: {
+		gap: 8,
+	},
+	sessionPrimaryStopBtn: {
+		borderRadius: 12,
+		height: 46,
+		alignItems: 'center',
+		justifyContent: 'center',
+	},
+	sessionPrimaryStopText: {
+		fontSize: 15,
+		fontWeight: '800',
+	},
+	sessionSecondaryPauseBtn: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		justifyContent: 'center',
+		gap: 6,
+		borderRadius: 12,
+		borderWidth: 1,
+		height: 42,
+	},
+	sessionSecondaryPauseText: {
+		fontSize: 13,
+		fontWeight: '800',
+	},
+	sessionDetailsCard: {
+		borderRadius: 14,
+		borderWidth: 1,
+		overflow: 'hidden',
+	},
+	sessionDetailRow: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		paddingHorizontal: 14,
+		paddingVertical: 12,
+		gap: 12,
+	},
+	sessionDetailIconBox: {
+		width: 34,
+		height: 34,
+		borderRadius: 10,
+		alignItems: 'center',
+		justifyContent: 'center',
+	},
+	sessionDetailTitle: {
+		fontSize: 13,
+		fontWeight: '800',
+	},
+	sessionDetailSub: {
+		fontSize: 11,
+		fontWeight: '500',
+		marginTop: 1,
+	},
+	sessionDetailDivider: {
+		height: 1,
+		marginLeft: 60,
+	},
+});
