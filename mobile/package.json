@@ -1,0 +1,47 @@
+{
+	"name": "mobile",
+	"productName": "Crea-Accent Studio Mobile",
+	"version": "1.5.2",
+	"description": "Crea-Accent Studio — CRM, ERP, Agenda, Dossiers & Duotecno Mobile Companion (Android & iOS)",
+	"main": "index.js",
+	"scripts": {
+		"dev": "expo start --lan --port 8081",
+		"start": "expo start --lan --port 8081",
+		"android": "expo run:android",
+		"ios": "expo run:ios",
+		"expo:prebuild": "expo prebuild --no-install",
+		"build": "tsc --noEmit && node scripts/build-native.mjs verify",
+		"dist": "node scripts/build-native.mjs all",
+		"dist:android": "node scripts/build-native.mjs android",
+		"dist:ios": "node scripts/build-native.mjs ios",
+		"lint": "tsc --noEmit"
+	},
+	"author": "Crea-Accent",
+	"license": "MIT",
+	"packageManager": "pnpm@11.24.0",
+	"dependencies": {
+		"@react-native-async-storage/async-storage": "2.2.0",
+		"expo": "~58.0.26",
+		"expo-camera": "^58.0.14",
+		"expo-clipboard": "~58.0.4",
+		"expo-haptics": "~58.0.8",
+		"expo-image-picker": "~58.0.10",
+		"expo-linking": "~58.0.17",
+		"expo-local-authentication": "~58.0.3",
+		"expo-location": "~58.0.23",
+		"expo-notifications": "~58.1.10",
+		"expo-status-bar": "~58.0.5",
+		"expo-task-manager": "~58.0.14",
+		"lucide-react-native": "^1.85.0",
+		"react": "19.3.0",
+		"react-native": "0.88.1",
+		"react-native-safe-area-context": "~5.11.1",
+		"react-native-svg": "^15.16.2",
+		"react-native-webview": "14.0.1"
+	},
+	"devDependencies": {
+		"@babel/core": "^7.29.16",
+		"@types/react": "^19.3.3",
+		"typescript": "^6.0.3"
+	}
+}
