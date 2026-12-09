@@ -1,0 +1,1101 @@
+/** @format */
+
+import * as Haptics from 'expo-haptics';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Linking, RefreshControl, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { computeFuzzySearchScore, fetchAllDossiers, fetchDossierDetail, logDossierTimelineUpdate, type StudioDossierDetail, type StudioDossierSummary, type StudioProjectSummary } from '../api';
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ExternalLink, Layers, Mail, MapPin, Plus, RefreshCw, Search, User, X } from '../icons';
+import { openDrivingNavigation, openNavigationAppPicker } from '../location';
+import { type MobileMetadata } from '../metadata';
+import { type MobileThemePalette } from '../theme';
+
+interface DossiersScreenProps {
+	metadata: MobileMetadata;
+	theme: MobileThemePalette;
+	active?: boolean;
+	onOpenAccount?: () => void;
+}
+
+function getInitials(name?: string): string {
+	const clean = String(name || '').trim();
+	if (!clean) return 'CA';
+	const parts = clean.split(/\s+/).filter(Boolean);
+	if (parts.length >= 2) return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+	return clean.slice(0, 2).toUpperCase();
+}
+
+type DossierTabId = 'overview' | 'subdossiers' | 'mails' | 'timeline' | 'werkbonnen';
+
+const DOSSIER_STAGES = [
+	{ key: 'lead', label: 'Lead', pct: 10, color: '#94a3b8' },
+	{ key: 'ontwerp', label: 'Ontwerp', pct: 22, color: '#38bdf8' },
+	{ key: 'offerte', label: 'Offerte', pct: 34, color: '#f59e0b' },
+	{ key: 'ruwbouw', label: 'Ruwbouw', pct: 46, color: '#f97316' },
+	{ key: 'afwerking', label: 'Afwerking', pct: 58, color: '#eab308' },
+	{ key: 'keuring', label: 'Keuring', pct: 70, color: '#a855f7' },
+	{ key: 'programmatie', label: 'Programmatie', pct: 82, color: '#6366f1' },
+	{ key: 'nazorg', label: 'Nazorg', pct: 92, color: '#ec4899' },
+	{ key: 'opgeleverd', label: 'Opgeleverd', pct: 100, color: '#22c55e' },
+] as const;
+
+type DossierStageKey = (typeof DOSSIER_STAGES)[number]['key'];
+
+function resolveStageInfo(status?: string) {
+	const s = String(status || '').toLowerCase();
+	let idx = 0;
+	if (s === 'opgeleverd' || s === 'oplevering' || s === 'afgerond') idx = 8;
+	else if (s === 'nazorg' || s === 'aftercare' || s === 'service') idx = 7;
+	else if (s === 'programmatie' || s === 'programmation') idx = 6;
+	else if (s === 'keuring') idx = 5;
+	else if (s === 'afwerking' || s === 'finish') idx = 4;
+	else if (s === 'ruwbouw' || s === 'uitvoering') idx = 3;
+	else if (s === 'offerte') idx = 2;
+	else if (s === 'ontwerp' || s === 'studie' || s === 'active') idx = 1;
+	return { index: idx, stage: DOSSIER_STAGES[idx] || DOSSIER_STAGES[0] };
+}
+
+function formatDossierTypeLabel(raw?: string): string {
+	const s = String(raw || '')
+		.trim()
+		.toLowerCase();
+	if (!s) return '';
+	if (s === 'woning' || s === 'residential' || s === 'house') return 'Woning';
+	if (s === 'appartement' || s === 'apartment') return 'Appartement';
+	if (s === 'bedrijf' || s === 'commercial' || s === 'kantoor') return 'Bedrijf';
+	if (s === 'nieuwbouw') return 'Nieuwbouw';
+	if (s === 'renovatie') return 'Renovatie';
+	return raw || '';
+}
+
+function cleanProjectCardTitle(project: StudioProjectSummary, dossier: StudioDossierSummary): string {
+	const raw = String(project.name || '').trim();
+	const dosName = String(dossier.name || '').trim();
+	if (dosName && raw.toLowerCase().startsWith(dosName.toLowerCase())) {
+		const stripped = raw
+			.slice(dosName.length)
+			.replace(/^[\s—–-]+/, '')
+			.trim();
+		if (stripped) return stripped;
+	}
+	return project.subdossierLabel || raw || project.projectCode || '';
+}
+
+function formatShortDate(iso?: string): string {
+	if (!iso) return '';
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return '';
+	return d.toLocaleDateString('nl-BE', { day: '2-digit', month: '2-digit', year: '2-digit' });
+}
+
+export function DossiersScreen({ metadata, theme, active = true, onOpenAccount }: DossiersScreenProps) {
+	const [loading, setLoading] = useState(true);
+	const [refreshing, setRefreshing] = useState(false);
+	const [dossiers, setDossiers] = useState<StudioDossierSummary[]>([]);
+	const [search, setSearch] = useState('');
+	const [debouncedSearch, setDebouncedSearch] = useState('');
+	const [stageFilter, setStageFilter] = useState<'all' | DossierStageKey>('all');
+
+	// Detail workspace state
+	const [selectedDossier, setSelectedDossier] = useState<StudioDossierSummary | null>(null);
+	const [detail, setDetail] = useState<StudioDossierDetail | null>(null);
+	const [detailLoading, setDetailLoading] = useState(false);
+	const [activeTab, setActiveTab] = useState<DossierTabId>('overview');
+	const [tabMenuOpen, setTabMenuOpen] = useState(false);
+	const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
+	const [expandedMailId, setExpandedMailId] = useState<string | null>(null);
+	const [timelineNote, setTimelineNote] = useState('');
+	const [savingNote, setSavingNote] = useState(false);
+
+	const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const baseDossiersRef = useRef<StudioDossierSummary[]>([]);
+	const searchCacheRef = useRef<Map<string, { items: StudioDossierSummary[]; at: number }>>(new Map());
+	const requestSeqRef = useRef(0);
+
+	useEffect(() => {
+		if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+		searchTimerRef.current = setTimeout(() => {
+			setDebouncedSearch(search.trim());
+		}, 320);
+		return () => {
+			if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+		};
+	}, [search]);
+
+	const loadDossiers = useCallback(
+		async (query: string, force = false) => {
+			const clean = query.trim().toLowerCase();
+			const cacheKey = clean;
+			const now = Date.now();
+			const CACHE_TTL_MS = 5 * 60 * 1000;
+
+			if (!force) {
+				if (clean.length === 1 && baseDossiersRef.current.length > 0) {
+					setDossiers(baseDossiersRef.current);
+					setLoading(false);
+					return;
+				}
+				const cached = searchCacheRef.current.get(cacheKey);
+				if (cached && now - cached.at < CACHE_TTL_MS) {
+					setDossiers(cached.items);
+					setLoading(false);
+					setRefreshing(false);
+					return;
+				}
+			} else {
+				searchCacheRef.current.clear();
+			}
+
+			const seq = ++requestSeqRef.current;
+			try {
+				const list = await fetchAllDossiers(metadata.domain, {
+					activeOnly: true,
+					search: query || undefined,
+					limit: query ? 250 : 100,
+				});
+				if (seq !== requestSeqRef.current) return;
+				searchCacheRef.current.set(cacheKey, { items: list, at: Date.now() });
+				if (!clean) {
+					baseDossiersRef.current = list;
+				}
+				setDossiers(list);
+			} catch {
+			} finally {
+				if (seq === requestSeqRef.current) {
+					setLoading(false);
+					setRefreshing(false);
+				}
+			}
+		},
+		[metadata.domain]
+	);
+
+	useEffect(() => {
+		if (!active) return;
+		if (dossiers.length === 0 && baseDossiersRef.current.length === 0) {
+			setLoading(true);
+		}
+		void loadDossiers(debouncedSearch);
+	}, [active, debouncedSearch, loadDossiers]);
+
+	const openDossierWorkspace = useCallback(
+		async (d: StudioDossierSummary) => {
+			void Haptics.selectionAsync().catch(() => {});
+			setSelectedDossier(d);
+			setDetail(null);
+			setActiveTab('overview');
+			setTabMenuOpen(false);
+			setSelectedProjectId('all');
+			setExpandedMailId(null);
+			setTimelineNote('');
+			setDetailLoading(true);
+			try {
+				const loaded = await fetchDossierDetail(d.id, metadata.activeUserId || metadata.activeUserEmail || undefined, metadata.domain);
+				setDetail(loaded);
+			} catch {
+			} finally {
+				setDetailLoading(false);
+			}
+		},
+		[metadata.activeUserEmail, metadata.activeUserId, metadata.domain]
+	);
+
+	const handleRefreshDetail = async () => {
+		if (!selectedDossier) return;
+		setDetailLoading(true);
+		try {
+			const loaded = await fetchDossierDetail(selectedDossier.id, metadata.activeUserId || metadata.activeUserEmail || undefined, metadata.domain);
+			setDetail(loaded);
+		} catch {
+		} finally {
+			setDetailLoading(false);
+		}
+	};
+
+	const handleAddTimelineNote = async () => {
+		if (!selectedDossier || !timelineNote.trim() || savingNote) return;
+		setSavingNote(true);
+		try {
+			await logDossierTimelineUpdate(
+				selectedDossier.id,
+				{
+					projectId: selectedProjectId !== 'all' ? selectedProjectId : undefined,
+					category: 'note',
+					title: 'Notitie (Mobiel)',
+					description: timelineNote.trim(),
+					actorName: metadata.activeUserName || 'Technieker',
+					actorEmail: metadata.activeUserEmail || undefined,
+				},
+				metadata.domain
+			);
+			setTimelineNote('');
+			void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+			await handleRefreshDetail();
+		} catch {
+		} finally {
+			setSavingNote(false);
+		}
+	};
+
+	const visibleDossiers = useMemo(() => {
+		const q = search.trim();
+		const stageFiltered = stageFilter === 'all' ? dossiers : dossiers.filter((d) => resolveStageInfo(d.status).stage.key === stageFilter);
+		if (!q) return stageFiltered;
+		return stageFiltered
+			.map((d, idx) => ({
+				d,
+				idx,
+				score: computeFuzzySearchScore(q, `${d.dossierCode} ${d.name} ${d.clientName || ''} ${d.address || ''}`),
+			}))
+			.filter((entry) => entry.score > 0)
+			.sort((a, b) => b.score - a.score || a.idx - b.idx)
+			.map((entry) => entry.d);
+	}, [dossiers, search, stageFilter]);
+
+	// --- WORKSPACE DETAIL VIEW ---
+	if (selectedDossier) {
+		const activeDossier = detail?.dossier || selectedDossier;
+		const projects: StudioProjectSummary[] = detail?.projects || activeDossier.projects || [];
+		const mailThreads = detail?.mailThreads || [];
+		const timelineEvents = !detail
+			? []
+			: selectedProjectId !== 'all' && Array.isArray(detail.projectTimelines?.[selectedProjectId])
+				? detail.projectTimelines[selectedProjectId]
+				: detail.masterTimeline || [];
+		const werkbonnen = activeDossier.werkbonnen || [];
+		const offertes = activeDossier.offertes || [];
+		const { index: stageIdx, stage } = resolveStageInfo(activeDossier.status);
+		const typeLabel = formatDossierTypeLabel(activeDossier.dossierType);
+		const resolvedAddress = activeDossier.address || (activeDossier.name?.includes(',') ? activeDossier.name.split(',').slice(1).join(',').trim() : '');
+
+		const workspaceTabs: Array<{ id: DossierTabId; label: string }> = [
+			{ id: 'overview', label: 'Overzicht' },
+			{ id: 'mails', label: mailThreads.length > 0 ? `Mails (${mailThreads.length})` : 'Mails' },
+			{ id: 'timeline', label: 'Tijdlijn' },
+			{ id: 'werkbonnen', label: 'Werkbonnen' },
+		];
+
+		return (
+			<View style={[styles.container, { backgroundColor: theme.background }]}>
+				{/* Rustige Workspace Header */}
+				<View style={[styles.detailHeader, { backgroundColor: theme.foreground, borderBottomColor: theme.border }]}>
+					<View style={styles.detailHeaderTop}>
+						<TouchableOpacity activeOpacity={0.8} onPress={() => setSelectedDossier(null)} style={[styles.iconBtn, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+							<ChevronLeft size={18} color={theme.text} strokeWidth={2.3} />
+						</TouchableOpacity>
+
+						<View style={{ flex: 1, minWidth: 0 }}>
+							<View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+								<View style={[styles.stageDot, { backgroundColor: stage.color }]} />
+								<Text style={{ fontSize: 11, fontWeight: '700', color: theme.textMuted }}>{activeDossier.dossierCode}</Text>
+								<Text style={{ fontSize: 11, fontWeight: '700', color: stage.color }}>· {stage.label}</Text>
+							</View>
+							<Text style={[styles.detailTitle, { color: theme.text }]} numberOfLines={1}>
+								{activeDossier.name}
+							</Text>
+						</View>
+
+						<TouchableOpacity activeOpacity={0.8} onPress={() => void handleRefreshDetail()} style={[styles.iconBtn, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+							<RefreshCw size={15} color={detailLoading ? theme.accent : theme.textMuted} strokeWidth={2.2} />
+						</TouchableOpacity>
+					</View>
+
+					{/* Projecten Roadmap als header van het dossier */}
+					{projects.length > 0 &&
+						(() => {
+							const indexedProjects = projects.map((project, originalIdx) => {
+								const info = resolveStageInfo(project.status);
+								return {
+									project,
+									shortCode: `P${originalIdx + 1}`,
+									title: cleanProjectCardTitle(project, activeDossier),
+									stageIdx: info.index,
+									stage: info.stage,
+								};
+							});
+							const trackCount = Math.max(indexedProjects.length, 4);
+							const trackSpacing = trackCount > 12 ? 4 : 7;
+							const tracksHeight = Math.min(110, trackCount * trackSpacing + 8);
+							const colW = 104;
+							const colGap = 6;
+							const totalW = DOSSIER_STAGES.length * colW + (DOSSIER_STAGES.length - 1) * colGap;
+							const selectedProjItem = selectedProjectId !== 'all' ? indexedProjects.find((p) => p.project.id === selectedProjectId) : null;
+
+							return (
+								<View style={{ gap: 6 }}>
+									{selectedProjItem && (
+										<View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+											<TouchableOpacity
+												activeOpacity={0.8}
+												onPress={() => setSelectedProjectId('all')}
+												style={[styles.miniTag, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
+											>
+												<Text style={{ fontSize: 10, fontWeight: '700', color: theme.accent }}>{selectedProjItem.shortCode} actief · Toon alles</Text>
+											</TouchableOpacity>
+										</View>
+									)}
+									<ScrollView style={{ maxHeight: 225 }} nestedScrollEnabled showsVerticalScrollIndicator>
+										<ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false}>
+											<View style={{ width: totalW, gap: 4, paddingVertical: 2 }}>
+												{/* Stage axis pills */}
+												<View style={{ flexDirection: 'row', gap: colGap }}>
+													{DOSSIER_STAGES.map((st, idx) => {
+														const stItems = indexedProjects.filter((p) => p.stageIdx === idx);
+														const hasProj = stItems.length > 0;
+														const isCurr = idx === stageIdx;
+														return (
+															<View key={st.key} style={{ width: colW, alignItems: 'center' }}>
+																<View
+																	style={[
+																		styles.roadmapStagePill,
+																		{
+																			backgroundColor: theme.background,
+																			borderColor: hasProj || isCurr ? theme.border : `${theme.border}66`,
+																		},
+																	]}
+																>
+																	<View style={[styles.stageDot, { backgroundColor: st.color, opacity: hasProj || isCurr ? 1 : 0.45 }]} />
+																	<Text style={{ fontSize: 10, fontWeight: '700', color: hasProj || isCurr ? theme.text : theme.textMuted }} numberOfLines={1}>
+																		{st.label}
+																	</Text>
+																	{stItems.length > 0 && <Text style={{ fontSize: 9, fontWeight: '800', color: theme.textMuted }}>{stItems.length}</Text>}
+																</View>
+															</View>
+														);
+													})}
+												</View>
+
+												{/* Horizontal Metro Tracks + Vertical Drop Lines */}
+												<View style={{ width: totalW, height: tracksHeight, position: 'relative' }}>
+													{Array.from({ length: trackCount }).map((_, trackIdx) => {
+														const item = indexedProjects[trackIdx];
+														const fallbackSt = DOSSIER_STAGES[trackIdx % DOSSIER_STAGES.length];
+														const lineColor = item ? item.stage.color : fallbackSt.color;
+														return (
+															<View
+																key={`track-${trackIdx}`}
+																style={{
+																	position: 'absolute',
+																	left: 0,
+																	right: 0,
+																	top: 6 + trackIdx * trackSpacing,
+																	height: 1,
+																	backgroundColor: lineColor,
+																	opacity: item ? 0.38 : 0.14,
+																}}
+															/>
+														);
+													})}
+													{DOSSIER_STAGES.map((st, stIdx) => {
+														const stItems = indexedProjects.filter((p) => p.stageIdx === stIdx);
+														if (stItems.length === 0) return null;
+														const firstTrackIdx = indexedProjects.findIndex((p) => p.stageIdx === stIdx);
+														const topPx = 6 + Math.max(0, firstTrackIdx) * trackSpacing;
+														const centerX = stIdx * (colW + colGap) + colW / 2;
+														return (
+															<View
+																key={`col-line-${st.key}`}
+																style={{
+																	position: 'absolute',
+																	left: centerX - 4,
+																	top: topPx,
+																	bottom: 0,
+																	width: 8,
+																	alignItems: 'center',
+																}}
+															>
+																<View style={{ width: 1, flex: 1, backgroundColor: st.color, opacity: 0.65 }} />
+																{stItems.map((it) => {
+																	const itemTrackIdx = indexedProjects.findIndex((p) => p.project.id === it.project.id);
+																	const nodeOffset = Math.max(0, itemTrackIdx - firstTrackIdx) * trackSpacing;
+																	return (
+																		<View
+																			key={`node-${it.project.id}`}
+																			style={{
+																				position: 'absolute',
+																				top: nodeOffset - 4,
+																				width: 8,
+																				height: 8,
+																				borderRadius: 4,
+																				backgroundColor: st.color,
+																				borderWidth: 1.5,
+																				borderColor: theme.foreground,
+																			}}
+																		/>
+																	);
+																})}
+															</View>
+														);
+													})}
+												</View>
+
+												{/* Stage Columns with Project Cards */}
+												<View style={{ flexDirection: 'row', gap: colGap, alignItems: 'flex-start' }}>
+													{DOSSIER_STAGES.map((st, stIdx) => {
+														const stItems = indexedProjects.filter((p) => p.stageIdx === stIdx);
+														return (
+															<View key={`col-cards-${st.key}`} style={{ width: colW, gap: 5 }}>
+																{stItems.map(({ project, shortCode, title }) => {
+																	const isSel = selectedProjectId === project.id;
+																	return (
+																		<TouchableOpacity
+																			key={project.id}
+																			activeOpacity={0.8}
+																			onPress={() => setSelectedProjectId(isSel ? 'all' : project.id)}
+																			style={[
+																				styles.roadmapCard,
+																				{
+																					backgroundColor: isSel ? theme.accentSoft : theme.background,
+																					borderColor: isSel ? theme.accent : theme.border,
+																				},
+																			]}
+																		>
+																			<Text style={{ fontSize: 10, fontWeight: '800', color: theme.accent }}>{shortCode}</Text>
+																			<Text style={{ fontSize: 11, fontWeight: '600', color: theme.text }} numberOfLines={2}>
+																				{project.subdossierLabel || title}
+																			</Text>
+																		</TouchableOpacity>
+																	);
+																})}
+															</View>
+														);
+													})}
+												</View>
+											</View>
+										</ScrollView>
+									</ScrollView>
+								</View>
+							);
+						})()}
+
+					{/* Workspace Tab Selector */}
+					<View style={{ gap: 6 }}>
+						<TouchableOpacity activeOpacity={0.8} onPress={() => setTabMenuOpen((v) => !v)} style={[styles.tabSelectorBtn, { backgroundColor: theme.card, borderColor: theme.border }]}>
+							<Text style={{ fontSize: 13, fontWeight: '700', color: theme.text }}>{workspaceTabs.find((tb) => tb.id === activeTab)?.label || 'Overzicht'}</Text>
+							<ChevronDown size={16} color={theme.textMuted} strokeWidth={2.2} />
+						</TouchableOpacity>
+						{tabMenuOpen && (
+							<View style={[styles.tabSelectorMenu, { backgroundColor: theme.card, borderColor: theme.border }]}>
+								{workspaceTabs.map((tab, idx) => {
+									const isSel = activeTab === tab.id;
+									return (
+										<TouchableOpacity
+											key={tab.id}
+											activeOpacity={0.8}
+											onPress={() => {
+												setActiveTab(tab.id);
+												setTabMenuOpen(false);
+											}}
+											style={[styles.tabSelectorOption, idx > 0 && { borderTopWidth: 1, borderTopColor: theme.border }, isSel && { backgroundColor: theme.accentSoft }]}
+										>
+											<Text style={{ fontSize: 13, fontWeight: '700', color: isSel ? theme.accent : theme.text }}>{tab.label}</Text>
+											{isSel && <Check size={15} color={theme.accent} strokeWidth={2.4} />}
+										</TouchableOpacity>
+									);
+								})}
+							</View>
+						)}
+					</View>
+				</View>
+
+				{/* Tab Body */}
+				<ScrollView contentContainerStyle={styles.detailBody} keyboardShouldPersistTaps="handled">
+					{detailLoading && !detail && (
+						<View style={{ paddingVertical: 20, alignItems: 'center' }}>
+							<ActivityIndicator size="small" color={theme.accent} />
+						</View>
+					)}
+
+					{activeTab === 'overview' && (
+						<>
+							{/* Dossier & Werfgegevens */}
+							<View style={[styles.sectionCard, { borderColor: theme.border }]}>
+								<Text style={[styles.sectionHeading, { color: theme.textMuted }]}>DOSSIER & WERFGEGEVENS</Text>
+
+								{activeDossier.clientName ? (
+									<View style={styles.detailRow}>
+										<Text style={[styles.detailLabel, { color: theme.textMuted }]}>Klant</Text>
+										<Text style={[styles.detailValue, { color: theme.text }]}>{activeDossier.clientName}</Text>
+									</View>
+								) : null}
+
+								{resolvedAddress ? (
+									<TouchableOpacity
+										activeOpacity={0.8}
+										onPress={() => openDrivingNavigation(resolvedAddress)}
+										onLongPress={() => openNavigationAppPicker(resolvedAddress)}
+										style={styles.detailRow}
+									>
+										<Text style={[styles.detailLabel, { color: theme.textMuted }]}>Adres</Text>
+										<View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+											<Text style={[styles.detailValue, { color: theme.accent, flex: 1 }]}>{resolvedAddress}</Text>
+											<ExternalLink size={12} color={theme.accent} strokeWidth={2.2} />
+										</View>
+									</TouchableOpacity>
+								) : null}
+
+								{activeDossier.contractor ? (
+									<View style={styles.detailRow}>
+										<Text style={[styles.detailLabel, { color: theme.textMuted }]}>Aannemer</Text>
+										<Text style={[styles.detailValue, { color: theme.text }]}>{activeDossier.contractor}</Text>
+									</View>
+								) : null}
+
+								{activeDossier.architect ? (
+									<View style={styles.detailRow}>
+										<Text style={[styles.detailLabel, { color: theme.textMuted }]}>Architect</Text>
+										<Text style={[styles.detailValue, { color: theme.text }]}>{activeDossier.architect}</Text>
+									</View>
+								) : null}
+
+								{Array.isArray(activeDossier.contactEmails) && activeDossier.contactEmails.length > 0 ? (
+									<View style={styles.detailRow}>
+										<Text style={[styles.detailLabel, { color: theme.textMuted }]}>E-mail</Text>
+										<Text style={[styles.detailValue, { color: theme.text }]}>{activeDossier.contactEmails.join(', ')}</Text>
+									</View>
+								) : null}
+
+								{activeDossier.notes ? (
+									<View style={styles.detailRow}>
+										<Text style={[styles.detailLabel, { color: theme.textMuted }]}>Notities</Text>
+										<Text style={[styles.detailValue, { color: theme.text }]}>{activeDossier.notes}</Text>
+									</View>
+								) : null}
+							</View>
+
+							{/* Subdossiers / Units Flat List */}
+							<View style={[styles.sectionCard, { borderColor: theme.border }]}>
+								<View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+									<Text style={[styles.sectionHeading, { color: theme.textMuted }]}>SUBDOSSIERS / UNITS</Text>
+									<Text style={{ fontSize: 11, fontWeight: '700', color: theme.textMuted }}>{projects.length}</Text>
+								</View>
+								{projects.length === 0 ? (
+									<Text style={{ fontSize: 12, color: theme.textMuted }}>Geen subdossiers gekoppeld.</Text>
+								) : (
+									projects.map((p, idx) => {
+										const pStage = resolveStageInfo(p.status).stage;
+										const isSel = selectedProjectId === p.id;
+										return (
+											<TouchableOpacity
+												key={p.id}
+												activeOpacity={0.8}
+												onPress={() => setSelectedProjectId(isSel ? 'all' : p.id)}
+												style={[styles.subprojectRow, { borderTopColor: theme.border, backgroundColor: isSel ? theme.accentSoft : 'transparent' }]}
+											>
+												<View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+													<View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+														<Text style={{ fontSize: 11, fontWeight: '800', color: theme.accent }}>P{idx + 1}</Text>
+														<Text style={{ fontSize: 11, fontWeight: '700', color: theme.textMuted }}>{p.subdossierLabel || p.projectCode || '-'}</Text>
+													</View>
+													<Text style={{ fontSize: 13, fontWeight: '600', color: theme.text }} numberOfLines={1}>
+														{p.name}
+													</Text>
+												</View>
+												<View style={[styles.stageBadge, { backgroundColor: `${pStage.color}20`, borderColor: `${pStage.color}55` }]}>
+													<View style={[styles.stageDot, { backgroundColor: pStage.color }]} />
+													<Text style={{ fontSize: 9, fontWeight: '700', color: pStage.color }}>{pStage.label.toUpperCase()}</Text>
+												</View>
+											</TouchableOpacity>
+										);
+									})
+								)}
+							</View>
+						</>
+					)}
+
+					{activeTab === 'subdossiers' && (
+						<View style={[styles.sectionCard, { borderColor: theme.border }]}>
+							<Text style={[styles.sectionHeading, { color: theme.textMuted }]}>ALLE SUBDOSSIERS ({projects.length})</Text>
+							{projects.length === 0 ? (
+								<Text style={{ fontSize: 12, color: theme.textMuted }}>Geen subdossiers gekoppeld.</Text>
+							) : (
+								projects.map((p, idx) => {
+									const pStage = resolveStageInfo(p.status).stage;
+									return (
+										<View key={p.id} style={[styles.subprojectRow, { borderTopColor: theme.border }]}>
+											<View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+												<View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+													<Text style={{ fontSize: 11, fontWeight: '800', color: theme.accent }}>P{idx + 1}</Text>
+													<Text style={{ fontSize: 11, fontWeight: '700', color: theme.textMuted }}>{p.subdossierLabel || p.projectCode || '-'}</Text>
+													{p.discipline ? <Text style={{ fontSize: 10, fontWeight: '600', color: theme.textMuted }}>· {p.discipline}</Text> : null}
+												</View>
+												<Text style={{ fontSize: 13, fontWeight: '700', color: theme.text }}>{p.name}</Text>
+												{(p.hasTrikker || p.hasCanbus || p.duotecnoVersion) && (
+													<View style={{ flexDirection: 'row', gap: 6, marginTop: 2 }}>
+														{p.hasTrikker && (
+															<View style={[styles.miniTag, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+																<Text style={{ fontSize: 10, fontWeight: '700', color: theme.text }}>Trikker</Text>
+															</View>
+														)}
+														{(p.hasCanbus || p.duotecnoVersion) && (
+															<View style={[styles.miniTag, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+																<Text style={{ fontSize: 10, fontWeight: '700', color: theme.text }}>Duotecno{p.duotecnoVersion ? ` ${p.duotecnoVersion}` : ''}</Text>
+															</View>
+														)}
+													</View>
+												)}
+											</View>
+											<View style={[styles.stageBadge, { backgroundColor: `${pStage.color}20`, borderColor: `${pStage.color}55` }]}>
+												<View style={[styles.stageDot, { backgroundColor: pStage.color }]} />
+												<Text style={{ fontSize: 9, fontWeight: '700', color: pStage.color }}>{pStage.label.toUpperCase()}</Text>
+											</View>
+										</View>
+									);
+								})
+							)}
+						</View>
+					)}
+
+					{activeTab === 'mails' && (
+						<View style={{ gap: 10 }}>
+							{mailThreads.length === 0 ? (
+								<View style={[styles.sectionCard, { borderColor: theme.border }]}>
+									<Text style={{ fontSize: 12, color: theme.textMuted }}>Geen projectmails gevonden voor dit dossier.</Text>
+								</View>
+							) : (
+								mailThreads.map((thread) => {
+									const isExp = expandedMailId === thread.id;
+									return (
+										<View key={thread.id} style={[styles.sectionCard, { backgroundColor: theme.card, borderColor: theme.border, gap: 6 }]}>
+											<TouchableOpacity
+												activeOpacity={0.8}
+												onPress={() => setExpandedMailId(isExp ? null : thread.id)}
+												style={{ flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}
+											>
+												<View style={{ flex: 1 }}>
+													<Text style={{ fontSize: 13, fontWeight: '700', color: theme.text }}>{thread.subject || '(Geen onderwerp)'}</Text>
+													{thread.snippet ? (
+														<Text style={{ fontSize: 11, color: theme.textMuted, marginTop: 2 }} numberOfLines={isExp ? undefined : 2}>
+															{thread.snippet}
+														</Text>
+													) : null}
+												</View>
+												<View style={{ alignItems: 'flex-end', gap: 2 }}>
+													<Text style={{ fontSize: 10, color: theme.textMuted }}>{formatShortDate(thread.lastMessageAt)}</Text>
+													{thread.messageCount ? <Text style={{ fontSize: 10, fontWeight: '700', color: theme.accent }}>{thread.messageCount} berichten</Text> : null}
+												</View>
+											</TouchableOpacity>
+											{isExp && Array.isArray(thread.messages) && thread.messages.length > 0 && (
+												<View style={{ borderTopWidth: 1, borderTopColor: theme.border, paddingTop: 8, gap: 8 }}>
+													{thread.messages.map((m) => (
+														<View key={m.id} style={[styles.mailMsgBox, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+															<View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 6 }}>
+																<Text style={{ fontSize: 11, fontWeight: '700', color: theme.text }} numberOfLines={1}>
+																	{m.from?.name || m.from?.email || 'Onbekend'}
+																</Text>
+																<Text style={{ fontSize: 10, color: theme.textMuted }}>{formatShortDate(m.sentAt)}</Text>
+															</View>
+															<Text style={{ fontSize: 12, color: theme.text, marginTop: 3 }}>{m.bodyText || m.bodyPreview || ''}</Text>
+														</View>
+													))}
+												</View>
+											)}
+										</View>
+									);
+								})
+							)}
+						</View>
+					)}
+
+					{activeTab === 'timeline' && (
+						<View style={{ gap: 10 }}>
+							{/* Quick note composer */}
+							<View style={[styles.sectionCard, { borderColor: theme.border }]}>
+								<View style={styles.searchRow}>
+									<TextInput
+										value={timelineNote}
+										onChangeText={setTimelineNote}
+										placeholder="Voeg notitie toe aan tijdlijn..."
+										placeholderTextColor={theme.textMuted}
+										style={[styles.noteInput, { backgroundColor: theme.recessed, color: theme.text, borderColor: theme.border }]}
+									/>
+									<TouchableOpacity
+										activeOpacity={0.85}
+										disabled={savingNote || !timelineNote.trim()}
+										onPress={() => void handleAddTimelineNote()}
+										style={[styles.addBtn, { backgroundColor: theme.accent, opacity: savingNote || !timelineNote.trim() ? 0.45 : 1 }]}
+									>
+										{savingNote ? <ActivityIndicator size="small" color={theme.accentOnPrimary} /> : <Plus size={16} color={theme.accentOnPrimary} strokeWidth={2.4} />}
+									</TouchableOpacity>
+								</View>
+							</View>
+
+							{timelineEvents.length === 0 ? (
+								<View style={[styles.sectionCard, { borderColor: theme.border }]}>
+									<Text style={{ fontSize: 12, color: theme.textMuted }}>Nog geen tijdlijn-activiteit geregistreerd.</Text>
+								</View>
+							) : (
+								timelineEvents.map((ev) => (
+									<View key={ev.id} style={[styles.sectionCard, { backgroundColor: theme.card, borderColor: theme.border, gap: 4 }]}>
+										<View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+											<View style={[styles.miniTag, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+												<Text style={{ fontSize: 9, fontWeight: '800', color: theme.accent }}>{String(ev.category || 'update').toUpperCase()}</Text>
+											</View>
+											<Text style={{ fontSize: 10, color: theme.textMuted }}>{formatShortDate(ev.occurredAt)}</Text>
+										</View>
+										<Text style={{ fontSize: 13, fontWeight: '700', color: theme.text }}>{ev.title}</Text>
+										{ev.description ? <Text style={{ fontSize: 12, color: theme.textMuted }}>{ev.description}</Text> : null}
+										{ev.actorName ? <Text style={{ fontSize: 10, color: theme.textMuted }}>Door {ev.actorName}</Text> : null}
+									</View>
+								))
+							)}
+						</View>
+					)}
+
+					{activeTab === 'werkbonnen' && (
+						<View style={{ gap: 10 }}>
+							<View style={[styles.sectionCard, { borderColor: theme.border }]}>
+								<Text style={[styles.sectionHeading, { color: theme.textMuted }]}>WERKBONNEN ({werkbonnen.length})</Text>
+								{werkbonnen.length === 0 ? (
+									<Text style={{ fontSize: 12, color: theme.textMuted }}>Geen werkbonnen gekoppeld.</Text>
+								) : (
+									werkbonnen.map((wb) => (
+										<View key={wb.id} style={[styles.subprojectRow, { borderTopColor: theme.border }]}>
+											<View style={{ flex: 1 }}>
+												<Text style={{ fontSize: 13, fontWeight: '700', color: theme.text }}>{wb.title || wb.code || wb.id}</Text>
+												<Text style={{ fontSize: 11, color: theme.textMuted }}>
+													{[wb.code, wb.date ? formatShortDate(wb.date) : '', wb.technician].filter(Boolean).join(' · ')}
+												</Text>
+											</View>
+											{wb.status ? (
+												<View style={[styles.miniTag, { backgroundColor: theme.recessed, borderColor: theme.border }]}>
+													<Text style={{ fontSize: 10, fontWeight: '700', color: theme.text }}>{wb.status}</Text>
+												</View>
+											) : null}
+										</View>
+									))
+								)}
+							</View>
+
+							{offertes.length > 0 && (
+								<View style={[styles.sectionCard, { borderColor: theme.border }]}>
+									<Text style={[styles.sectionHeading, { color: theme.textMuted }]}>OFFERTES ({offertes.length})</Text>
+									{offertes.map((of) => (
+										<View key={of.id} style={[styles.subprojectRow, { borderTopColor: theme.border }]}>
+											<View style={{ flex: 1 }}>
+												<Text style={{ fontSize: 13, fontWeight: '700', color: theme.text }}>{of.title || of.code || of.fileName}</Text>
+												{of.status ? <Text style={{ fontSize: 11, color: theme.textMuted }}>{of.status}</Text> : null}
+											</View>
+											{typeof of.amount === 'number' ? <Text style={{ fontSize: 12, fontWeight: '700', color: theme.accent }}>€ {of.amount.toFixed(2)}</Text> : null}
+										</View>
+									))}
+								</View>
+							)}
+						</View>
+					)}
+				</ScrollView>
+			</View>
+		);
+	}
+
+	// --- OVERVIEW LIST VIEW ---
+	return (
+		<View style={[styles.container, { backgroundColor: theme.background }]}>
+			{/* Header (exact zoals Stock) */}
+			<View style={[styles.topHeader, { backgroundColor: theme.foreground, borderBottomColor: theme.border }]}>
+				<View style={styles.headerTopRow}>
+					<View style={[styles.lookupBar, { backgroundColor: theme.card, borderColor: theme.border }]}>
+						<Search size={16} color={theme.textMuted} />
+						<TextInput
+							value={search}
+							onChangeText={setSearch}
+							placeholder="Zoek actief dossier, klant of adres..."
+							placeholderTextColor={theme.textMuted}
+							autoCapitalize="none"
+							returnKeyType="search"
+							style={[styles.searchInput, { color: theme.text, fontSize: 13 }]}
+						/>
+						{search.length > 0 && (
+							<TouchableOpacity activeOpacity={0.7} onPress={() => setSearch('')}>
+								<X size={15} color={theme.textMuted} />
+							</TouchableOpacity>
+						)}
+					</View>
+					{onOpenAccount && (
+						<TouchableOpacity activeOpacity={0.8} onPress={onOpenAccount} style={[styles.userAvatarBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+							<Text style={[styles.userAvatarText, { color: theme.accent }]}>{getInitials(metadata.activeUserName)}</Text>
+						</TouchableOpacity>
+					)}
+				</View>
+			</View>
+
+			{/* Active Dossiers Flat List */}
+			<ScrollView
+				contentContainerStyle={styles.listContent}
+				refreshControl={
+					<RefreshControl
+						refreshing={refreshing}
+						onRefresh={() => {
+							setRefreshing(true);
+							void loadDossiers(debouncedSearch, true);
+						}}
+						tintColor={theme.accent}
+					/>
+				}
+			>
+				{loading && visibleDossiers.length === 0 ? (
+					<View style={styles.loaderBox}>
+						<ActivityIndicator size="small" color={theme.accent} />
+					</View>
+				) : visibleDossiers.length === 0 ? (
+					<View style={[styles.emptyBox, { borderColor: theme.border, margin: 16 }]}>
+						<Text style={{ fontSize: 13, fontWeight: '700', color: theme.text }}>Geen actieve dossiers gevonden</Text>
+						<Text style={{ fontSize: 12, color: theme.textMuted, textAlign: 'center' }}>
+							{debouncedSearch ? 'Pas je zoekopdracht aan om andere actieve dossiers te vinden.' : 'Er zijn momenteel geen actieve dossiers beschikbaar.'}
+						</Text>
+					</View>
+				) : (
+					<View style={{ flex: 1 }}>
+						{visibleDossiers.map((d) => {
+							const { stage } = resolveStageInfo(d.status);
+							const subLine = [d.clientName && d.clientName !== d.name ? d.clientName : '', d.address || ''].filter(Boolean).join(' · ');
+
+							return (
+								<TouchableOpacity
+									key={d.id}
+									activeOpacity={0.75}
+									onPress={() => void openDossierWorkspace(d)}
+									style={[styles.dossierRow, { borderBottomWidth: 1, borderBottomColor: theme.border }]}
+								>
+									<View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+										<View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+											<View style={[styles.stageDot, { backgroundColor: stage.color }]} />
+											<Text style={{ fontSize: 11, fontWeight: '700', color: theme.textMuted }}>{d.dossierCode}</Text>
+											<Text style={{ fontSize: 10, fontWeight: '700', color: stage.color }}>· {stage.label}</Text>
+										</View>
+										<Text style={{ fontSize: 14, fontWeight: '700', color: theme.text }} numberOfLines={1}>
+											{d.name}
+										</Text>
+										{subLine ? (
+											<Text style={{ fontSize: 12, color: theme.textMuted }} numberOfLines={1}>
+												{subLine}
+											</Text>
+										) : null}
+									</View>
+									<ChevronRight size={16} color={theme.textMuted} strokeWidth={2} />
+								</TouchableOpacity>
+							);
+						})}
+					</View>
+				)}
+			</ScrollView>
+		</View>
+	);
+}
+
+const styles = StyleSheet.create({
+	container: { flex: 1 },
+	topHeader: {
+		paddingHorizontal: 16,
+		paddingTop: 12,
+		paddingBottom: 10,
+		borderBottomWidth: 1,
+		gap: 10,
+	},
+	headerTopRow: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		justifyContent: 'space-between',
+		gap: 12,
+	},
+	lookupBar: {
+		flex: 1,
+		height: 38,
+		borderRadius: 9,
+		borderWidth: 1,
+		paddingHorizontal: 10,
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 8,
+	},
+	userAvatarBtn: { width: 34, height: 34, borderRadius: 17, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+	userAvatarText: { fontSize: 12, fontWeight: '800', letterSpacing: 0.4 },
+	iconBtn: {
+		width: 34,
+		height: 34,
+		borderRadius: 9,
+		borderWidth: 1,
+		alignItems: 'center',
+		justifyContent: 'center',
+	},
+	searchInput: { flex: 1, fontSize: 13, paddingVertical: 0 },
+	filterRow: { gap: 6, paddingVertical: 2 },
+	filterChip: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 5,
+		paddingHorizontal: 10,
+		paddingVertical: 5,
+		borderRadius: 999,
+		borderWidth: 1,
+	},
+	listContent: { minHeight: '100%' },
+	loaderBox: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingVertical: 48 },
+	emptyBox: {
+		borderRadius: 12,
+		borderWidth: 1,
+		padding: 24,
+		alignItems: 'center',
+		gap: 6,
+	},
+	dossierRow: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		justifyContent: 'space-between',
+		gap: 10,
+		paddingHorizontal: 16,
+		paddingVertical: 13,
+	},
+	dossierCard: {
+		borderRadius: 12,
+		borderWidth: 1,
+		padding: 13,
+		gap: 8,
+	},
+	cardTopRow: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		justifyContent: 'space-between',
+		gap: 8,
+	},
+	codePill: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 5,
+		paddingHorizontal: 8,
+		paddingVertical: 3,
+		borderRadius: 6,
+		borderWidth: 1,
+	},
+	stageDot: { width: 6, height: 6, borderRadius: 3 },
+	stageBadge: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 5,
+		paddingHorizontal: 8,
+		paddingVertical: 3,
+		borderRadius: 999,
+		borderWidth: 1,
+	},
+	cardTitle: { fontSize: 15, fontWeight: '700', letterSpacing: -0.2 },
+	metaLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+	cardBottomRow: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		justifyContent: 'space-between',
+		paddingTop: 4,
+		gap: 8,
+	},
+	miniTag: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 4,
+		paddingHorizontal: 7,
+		paddingVertical: 2,
+		borderRadius: 6,
+		borderWidth: 1,
+	},
+	activePill: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 4,
+	},
+	detailHeader: {
+		paddingHorizontal: 14,
+		paddingTop: 12,
+		paddingBottom: 10,
+		borderBottomWidth: 1,
+		gap: 10,
+	},
+	detailHeaderTop: {
+		flexDirection: 'row',
+		alignItems: 'flex-start',
+		gap: 10,
+	},
+	detailTitle: { fontSize: 16, fontWeight: '800', marginTop: 4, letterSpacing: -0.2 },
+	progressSection: { gap: 5 },
+	progressTrack: { height: 6, borderRadius: 999, borderWidth: 1, overflow: 'hidden' },
+	progressFill: { height: '100%', borderRadius: 999 },
+	progressLabelsRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+	tabSelectorBtn: {
+		height: 36,
+		borderRadius: 9,
+		borderWidth: 1,
+		paddingHorizontal: 12,
+		flexDirection: 'row',
+		alignItems: 'center',
+		justifyContent: 'space-between',
+	},
+	tabSelectorMenu: {
+		borderRadius: 10,
+		borderWidth: 1,
+		overflow: 'hidden',
+	},
+	tabSelectorOption: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		justifyContent: 'space-between',
+		paddingHorizontal: 12,
+		paddingVertical: 10,
+	},
+	detailBody: { minHeight: '100%' },
+	sectionCard: {
+		borderBottomWidth: 1,
+		paddingHorizontal: 16,
+		paddingVertical: 14,
+		gap: 8,
+	},
+	sectionHeading: { fontSize: 10, fontWeight: '800', letterSpacing: 0.7 },
+	detailRow: {
+		flexDirection: 'row',
+		alignItems: 'flex-start',
+		gap: 10,
+		paddingVertical: 3,
+	},
+	detailLabel: { width: 78, fontSize: 12, fontWeight: '600' },
+	detailValue: { flex: 1, fontSize: 12, fontWeight: '600' },
+	subprojectRow: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		justifyContent: 'space-between',
+		gap: 10,
+		paddingVertical: 9,
+		borderTopWidth: 1,
+	},
+	mailMsgBox: {
+		borderRadius: 8,
+		borderWidth: 1,
+		padding: 9,
+	},
+	searchRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+	noteInput: {
+		flex: 1,
+		height: 36,
+		borderRadius: 8,
+		borderWidth: 1,
+		paddingHorizontal: 10,
+		fontSize: 13,
+	},
+	addBtn: {
+		width: 36,
+		height: 36,
+		borderRadius: 8,
+		alignItems: 'center',
+		justifyContent: 'center',
+	},
+	roadmapStagePill: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 4,
+		paddingHorizontal: 7,
+		paddingVertical: 3,
+		borderRadius: 6,
+		borderWidth: 1,
+	},
+	roadmapCard: {
+		borderRadius: 8,
+		borderWidth: 1,
+		paddingHorizontal: 8,
+		paddingVertical: 6,
+		gap: 2,
+	},
+});
