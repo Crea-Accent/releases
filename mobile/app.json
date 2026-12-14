@@ -1,0 +1,100 @@
+{
+	"expo": {
+		"name": "Crea-Accent Studio",
+		"slug": "crea-accent-studio-mobile",
+		"version": "1.5.10",
+		"orientation": "default",
+		"icon": "./public/icon.png",
+		"scheme": "crea-accent",
+		"userInterfaceStyle": "automatic",
+		"newArchEnabled": false,
+		"splash": {
+			"image": "./public/logo.png",
+			"resizeMode": "contain",
+			"backgroundColor": "#09090b"
+		},
+		"ios": {
+			"supportsTablet": true,
+			"bundleIdentifier": "app.creaaccent.studio.mobile",
+			"buildNumber": "1",
+			"associatedDomains": ["applinks:app.crea-accent.app", "applinks:account.crea-accent.app", "applinks:portal.crea-accent.app"],
+			"infoPlist": {
+				"ITSAppUsesNonExemptEncryption": false,
+				"NSFaceIDUsageDescription": "Use Face ID or Touch ID to unlock the Crea-Accent Studio privacy shield and verify sensitive actions.",
+				"NSCameraUsageDescription": "Use the camera to scan QR device pairing codes and capture site photos for Dossiers.",
+				"NSPhotoLibraryUsageDescription": "Select photos from your library to attach to Werkbonnen and Dossiers.",
+				"NSLocationWhenInUseUsageDescription": "Gebruik je huidige locatie om de rijtijd naar afspraken en werkbonnen te berekenen.",
+				"NSLocationAlwaysAndWhenInUseUsageDescription": "Gebruik je locatie om automatisch rijtijd en aankomst op de werf te registreren op je werkbon.",
+				"UIBackgroundModes": ["remote-notification", "fetch", "location"]
+			}
+		},
+		"android": {
+			"package": "app.creaaccent.studio.mobile",
+			"versionCode": 1,
+			"adaptiveIcon": {
+				"foregroundImage": "./public/icon.png",
+				"backgroundColor": "#09090b"
+			},
+			"permissions": [
+				"INTERNET",
+				"ACCESS_NETWORK_STATE",
+				"ACCESS_COARSE_LOCATION",
+				"ACCESS_FINE_LOCATION",
+				"ACCESS_BACKGROUND_LOCATION",
+				"FOREGROUND_SERVICE",
+				"FOREGROUND_SERVICE_LOCATION",
+				"CAMERA",
+				"USE_BIOMETRIC",
+				"USE_FINGERPRINT",
+				"VIBRATE",
+				"RECEIVE_BOOT_COMPLETED",
+				"POST_NOTIFICATIONS",
+				"REQUEST_INSTALL_PACKAGES"
+			],
+			"intentFilters": [
+				{
+					"action": "VIEW",
+					"autoVerify": true,
+					"data": [
+						{
+							"scheme": "https",
+							"host": "app.crea-accent.app",
+							"pathPrefix": "/"
+						},
+						{
+							"scheme": "https",
+							"host": "account.crea-accent.app",
+							"pathPrefix": "/login/qr"
+						},
+						{
+							"scheme": "crea-accent"
+						}
+					],
+					"category": ["BROWSABLE", "DEFAULT"]
+				}
+			]
+		},
+		"plugins": [
+			[
+				"expo-camera",
+				{
+					"cameraPermission": "Gebruik de camera om QR-codes en productbarcodes te scannen in de voorraad."
+				}
+			],
+			[
+				"expo-location",
+				{
+					"locationAlwaysAndWhenInUsePermission": "Gebruik je locatie altijd om automatisch rijtijd en aanwezigheid op de werf te registreren, ook op de achtergrond.",
+					"isIosBackgroundLocationEnabled": true,
+					"isAndroidBackgroundLocationEnabled": true,
+					"isAndroidForegroundServiceEnabled": true
+				}
+			]
+		],
+		"extra": {
+			"releaseChannel": "stable",
+			"domain": "crea-accent.app",
+			"appId": "CreaAccent.Studio.Mobile"
+		}
+	}
+}
