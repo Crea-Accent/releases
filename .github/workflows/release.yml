@@ -1,0 +1,129 @@
+# @format
+
+name: Release Desktop
+
+on:
+    push:
+        tags:
+            - 'desktop@*'
+    workflow_dispatch:
+
+concurrency:
+    group: public-desktop-release
+    cancel-in-progress: true
+
+env:
+    FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+    contents: write
+    actions: write
+
+jobs:
+    release-desktop:
+        name: Build & Publish Desktop (${{ matrix.os }})
+        runs-on: ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [windows-latest, ubuntu-latest, macos-latest]
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Setup Node
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+
+            - name: Install pnpm
+              run: npm install -g pnpm@11.24.0
+
+            - name: Install dependencies
+              run: pnpm install --no-frozen-lockfile
+
+            - name: Build and Package Desktop
+              run: pnpm run dist
+              env:
+                  CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+            - name: Publish OS Installer to GitHub Release
+              shell: bash
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              run: |
+                  VERSION=$(node -p "require('./package.json').version")
+                  TAG_NAME="desktop@${VERSION}"
+
+                  for i in 1 2 3 4; do
+                    if gh release view "${TAG_NAME}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+                      break
+                    fi
+                    gh release create "${TAG_NAME}" \
+                      --repo "${{ github.repository }}" \
+                      --target "${{ github.sha }}" \
+                      --title "Desktop ${TAG_NAME}" \
+                      --notes "Official Desktop release for Crea-Accent Studio (${TAG_NAME})." \
+                      --draft=false \
+                      --prerelease=false >/dev/null 2>&1 || sleep 2
+                  done
+
+                  shopt -s nullglob
+                  FILES=(
+                    release/*.exe
+                    release/*.dmg
+                    release/*.AppImage
+                    release/latest*.yml
+                    release/*.blockmap
+                  )
+                  if [ ${#FILES[@]} -eq 0 ]; then
+                    echo "::error::No installer artifacts found in release/"
+                    exit 1
+                  fi
+                  echo "Uploading ${#FILES[@]} asset(s) to ${TAG_NAME}..."
+                  gh release upload "${TAG_NAME}" "${FILES[@]}" --repo "${{ github.repository }}" --clobber
+
+    retry-macos-if-github-issue:
+        name: Check Mac Failure & Auto-Retry
+        needs: [release-desktop]
+        if: ${{ failure() && github.run_attempt < 4 }}
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            actions: write
+        steps:
+            - name: Inspect macOS Failure & Retry If GitHub Infra Issue
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  RUN_ID: ${{ github.run_id }}
+                  REPO: ${{ github.repository }}
+                  ATTEMPT: ${{ github.run_attempt }}
+              run: |
+                  sleep 10
+                  JOBS_JSON=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs")
+                  SHOULD_RETRY=$(node -e '
+                    const fs = require("fs");
+                    const data = JSON.parse(fs.readFileSync(0, "utf8"));
+                    const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+                    const failed = jobs.filter(j => j.conclusion === "failure" || j.conclusion === "cancelled" || j.conclusion === "timed_out");
+                    if (failed.length === 0) { console.log("no"); process.exit(0); }
+                    let infraOnly = true;
+                    for (const j of failed) {
+                      const isMac = /mac|ios/i.test(j.name || "") || (j.labels || []).some(l => /mac/i.test(l));
+                      const steps = Array.isArray(j.steps) ? j.steps : [];
+                      const hasCodeStepFail = steps.some(s => s.conclusion === "failure" && /build|package|test|lint|publish|upload/i.test(s.name || ""));
+                      const cancelledOrUnacquired = j.conclusion === "cancelled" || j.conclusion === "timed_out" || steps.length <= 1;
+                      if (!isMac || (!cancelledOrUnacquired && hasCodeStepFail)) {
+                        infraOnly = false;
+                      }
+                    }
+                    console.log(infraOnly ? "yes" : "no");
+                  ' <<< "${JOBS_JSON}")
+
+                  if [ "${SHOULD_RETRY}" = "yes" ]; then
+                    echo "GitHub macOS runner issue detected (attempt ${ATTEMPT}/3). Waiting 3 minutes before retrying failed jobs..."
+                    sleep 180
+                    gh run rerun "${RUN_ID}" --failed --repo "${REPO}"
+                  else
+                    echo "Failure is not a GitHub macOS runner/capacity issue — skipping automatic retry."
+                    exit 1
+                  fi
