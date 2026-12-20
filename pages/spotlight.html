@@ -1,0 +1,637 @@
+<!-- @format -->
+<!doctype html>
+<html lang="nl">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>Crea-Accent Spotlight</title>
+		<style>
+			:root {
+				--bg: #141615;
+				--fg: #1f2320;
+				--border: rgba(255, 255, 255, 0.14);
+				--text: #f4f3ee;
+				--muted: #9ca3af;
+				--accent: #a4b795;
+				--accent-soft: rgba(164, 183, 149, 0.16);
+			}
+			* {
+				box-sizing: border-box;
+				margin: 0;
+				padding: 0;
+			}
+			html,
+			body {
+				width: 100%;
+				height: 100%;
+				background: transparent !important;
+				overflow: hidden;
+				font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+				color: var(--text);
+				user-select: none;
+			}
+			.shell {
+				width: 640px;
+				margin: 8px auto 0;
+				border-radius: 14px;
+				background: var(--bg);
+				border: 1px solid var(--border);
+				overflow: hidden;
+			}
+			.input-row {
+				display: flex;
+				align-items: center;
+				gap: 12px;
+				padding: 14px 16px;
+				height: 58px;
+			}
+			.search-icon {
+				color: var(--accent);
+				flex-shrink: 0;
+			}
+			input {
+				flex: 1;
+				background: transparent;
+				border: none;
+				outline: none;
+				color: var(--text);
+				font-size: 16px;
+				font-weight: 500;
+			}
+			input::placeholder {
+				color: var(--muted);
+			}
+			.kbd {
+				font-size: 11px;
+				font-weight: 600;
+				color: var(--muted);
+				padding: 3px 7px;
+				border-radius: 6px;
+				border: 1px solid var(--border);
+				background: var(--fg);
+				flex-shrink: 0;
+			}
+			.results {
+				border-top: 1px solid var(--border);
+				max-height: 410px;
+				overflow-y: auto;
+				padding: 6px;
+			}
+			.empty-state {
+				padding: 14px 12px;
+				font-size: 12.5px;
+				color: var(--muted);
+				text-align: center;
+			}
+			.panel-card {
+				padding: 12px 14px;
+				display: flex;
+				flex-direction: column;
+				gap: 10px;
+			}
+			.panel-title {
+				font-size: 11px;
+				font-weight: 700;
+				text-transform: uppercase;
+				letter-spacing: 0.06em;
+				color: var(--accent);
+			}
+			.panel-body {
+				font-size: 13px;
+				line-height: 1.5;
+				color: var(--text);
+				white-space: pre-wrap;
+				user-select: text;
+				max-height: 300px;
+				overflow-y: auto;
+			}
+			.panel-actions {
+				display: flex;
+				align-items: center;
+				justify-content: flex-end;
+				gap: 8px;
+			}
+			.btn {
+				font-size: 12px;
+				font-weight: 600;
+				padding: 5px 10px;
+				border-radius: 7px;
+				border: 1px solid var(--border);
+				background: var(--fg);
+				color: var(--text);
+				cursor: pointer;
+			}
+			.btn-primary {
+				background: var(--accent);
+				color: #141615;
+				border-color: var(--accent);
+			}
+			.results:empty {
+				display: none;
+				border-top: none;
+				padding: 0;
+			}
+			.group-title {
+				font-size: 10px;
+				font-weight: 700;
+				text-transform: uppercase;
+				letter-spacing: 0.08em;
+				color: var(--muted);
+				padding: 6px 10px 4px;
+			}
+			.item {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 10px;
+				padding: 8px 10px;
+				border-radius: 9px;
+				cursor: pointer;
+				border: 1px solid transparent;
+			}
+			.item.active {
+				background: var(--accent-soft);
+				border-color: rgba(164, 183, 149, 0.35);
+			}
+			.item-main {
+				min-width: 0;
+				flex: 1;
+			}
+			.item-title {
+				font-size: 13.5px;
+				font-weight: 600;
+				color: var(--text);
+				white-space: nowrap;
+				overflow: hidden;
+				text-overflow: ellipsis;
+			}
+			.item-sub {
+				font-size: 11.5px;
+				color: var(--muted);
+				white-space: nowrap;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				margin-top: 1px;
+			}
+			.item-badge {
+				font-size: 10px;
+				font-weight: 700;
+				color: var(--accent);
+				background: var(--accent-soft);
+				padding: 2px 7px;
+				border-radius: 6px;
+				flex-shrink: 0;
+			}
+		</style>
+	</head>
+	<body>
+		<div class="shell" id="shell">
+			<div class="input-row">
+				<svg class="search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+					<circle cx="11" cy="11" r="8"></circle>
+					<path d="m21 21-4.3-4.3"></path>
+				</svg>
+				<input id="q" type="text" placeholder="Zoek... of typ /afspraak, /taak, /werkbon, of ? vraag CreAI" autofocus autocomplete="off" spellcheck="false" />
+				<span class="kbd" id="hint">ESC</span>
+			</div>
+			<div class="results" id="results"></div>
+		</div>
+
+		<script>
+			const api = window.electron;
+			const input = document.getElementById('q');
+			const resultsEl = document.getElementById('results');
+			const shell = document.getElementById('shell');
+			const hint = document.getElementById('hint');
+
+			const STATIC_APPS = [
+				{ section: 'Apps', title: 'Planning & Home', sub: 'app.crea-accent.app', url: 'https://app.crea-accent.app', keywords: 'home dashboard planning agenda' },
+				{ section: 'Apps', title: 'Dossiers', sub: 'app.crea-accent.app/dossiers', url: 'https://app.crea-accent.app/dossiers', keywords: 'dossiers projecten werven' },
+				{ section: 'Apps', title: 'Werkbonnen', sub: 'app.crea-accent.app/werkbonnen', url: 'https://app.crea-accent.app/werkbonnen', keywords: 'werkbonnen interventies' },
+				{
+					section: 'Apps',
+					title: 'Richtlijnen & Kennisbank',
+					sub: 'app.crea-accent.app/guidelines',
+					url: 'https://app.crea-accent.app/guidelines',
+					keywords: 'richtlijnen arei duotecno trikker',
+				},
+				{ section: 'Apps', title: 'Stock & Magazijn', sub: 'stock.crea-accent.app', url: 'https://stock.crea-accent.app', keywords: 'stock magazijn bestellingen cafca' },
+				{ section: 'Apps', title: 'Mail', sub: 'mail.crea-accent.app', url: 'https://mail.crea-accent.app', keywords: 'mail outlook inbox' },
+				{ section: 'Apps', title: 'Admin', sub: 'admin.crea-accent.app', url: 'https://admin.crea-accent.app', keywords: 'admin personeel rollen' },
+				{ section: 'Apps', title: 'Account & Instellingen', sub: 'account.crea-accent.app', url: 'https://account.crea-accent.app', keywords: 'account instellingen profiel' },
+				{ section: 'Apps', title: 'Events', sub: 'events.crea-accent.app', url: 'https://events.crea-accent.app', keywords: 'events showroom' },
+			];
+
+			let items = [];
+			let selectedIdx = 0;
+			let searchTimer = null;
+			let reqSeq = 0;
+			let specialPanel = null; // { title, body, actionLabel?, actionUrl? }
+
+			function parseQuickAgenda(raw) {
+				let eventType = 'algemeen';
+				let typeLabel = 'Afspraak';
+				if (/^\/taak\b/i.test(raw)) {
+					eventType = 'taak';
+					typeLabel = 'Taak';
+				} else if (/^\/werkbon\b/i.test(raw)) {
+					eventType = 'werkbon';
+					typeLabel = 'Werkbon';
+				}
+				let text = raw.replace(/^\/(agenda|afspraak|taak|werkbon)\s*/i, '').trim();
+
+				// Extract @locatie (tot eind of volgende tag)
+				let location = '';
+				const locMatch = text.match(
+					/@([^\s@#]+(?:\s+[^\s@#]+)*?)(?=\s+(?:vandaag|morgen|overmorgen|ma|di|wo|do|vr|za|zo|maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|hele dag|\d{1,2}[:u/])|$)/i
+				);
+				if (locMatch) {
+					location = locMatch[1].trim();
+					text = text.replace(locMatch[0], '').trim();
+				}
+
+				// Extract dossierCode / projectId
+				const dossierMatch = text.match(/\b(D20\d{4,})\b/i);
+				const projectMatch = text.match(/\b(P20\d{5,})\b/i);
+				const dossierCode = dossierMatch ? dossierMatch[1].toUpperCase() : '';
+				const projectId = projectMatch ? projectMatch[1].toUpperCase() : '';
+
+				const now = new Date();
+				const day = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+				if (/\bovermorgen\b/i.test(text)) {
+					day.setDate(day.getDate() + 2);
+					text = text.replace(/\bovermorgen\b/i, '').trim();
+				} else if (/\bmorgen\b/i.test(text)) {
+					day.setDate(day.getDate() + 1);
+					text = text.replace(/\bmorgen\b/i, '').trim();
+				} else if (/\bvandaag\b/i.test(text)) {
+					text = text.replace(/\bvandaag\b/i, '').trim();
+				} else {
+					const wdMap = { zo: 0, zondag: 0, ma: 1, maandag: 1, di: 2, dinsdag: 2, wo: 3, woensdag: 3, do: 4, donderdag: 4, vr: 5, vrijdag: 5, za: 6, zaterdag: 6 };
+					const wdMatch = text.match(/\b(zondag|maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zo|ma|di|wo|do|vr|za)\b/i);
+					if (wdMatch) {
+						const targetDow = wdMap[wdMatch[1].toLowerCase()];
+						let diff = (targetDow - day.getDay() + 7) % 7;
+						if (diff === 0) diff = 7;
+						day.setDate(day.getDate() + diff);
+						text = text.replace(wdMatch[0], '').trim();
+					} else {
+						const dateMatch = text.match(/\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b/);
+						if (dateMatch) {
+							const dNum = Number(dateMatch[1]);
+							const mNum = Number(dateMatch[2]) - 1;
+							let yNum = dateMatch[3] ? Number(dateMatch[3]) : now.getFullYear();
+							if (yNum < 100) yNum += 2000;
+							const cand = new Date(yNum, mNum, dNum);
+							if (!Number.isNaN(cand.getTime())) {
+								if (!dateMatch[3] && cand < day) cand.setFullYear(cand.getFullYear() + 1);
+								day.setFullYear(cand.getFullYear(), cand.getMonth(), cand.getDate());
+							}
+							text = text.replace(dateMatch[0], '').trim();
+						}
+					}
+				}
+
+				const isAllDay = /\bhele\s*dag\b/i.test(text);
+				if (isAllDay) text = text.replace(/\bhele\s*dag\b/i, '').trim();
+
+				let startHour = Math.min(18, Math.max(8, now.getHours() + 1));
+				let startMin = 0;
+				let durationMins = 60;
+				const rangeMatch = text.match(/\b(\d{1,2})(?:[:u](\d{2}))?\s*-\s*(\d{1,2})(?:[:u](\d{2}))?\b/i);
+				if (rangeMatch) {
+					startHour = Math.min(23, Math.max(0, Number(rangeMatch[1])));
+					startMin = rangeMatch[2] ? Math.min(59, Number(rangeMatch[2])) : 0;
+					const endHour = Math.min(23, Math.max(0, Number(rangeMatch[3])));
+					const endMin = rangeMatch[4] ? Math.min(59, Number(rangeMatch[4])) : 0;
+					durationMins = Math.max(15, endHour * 60 + endMin - (startHour * 60 + startMin));
+					text = text.replace(rangeMatch[0], '').trim();
+				} else {
+					const timeMatch = text.match(/\b(\d{1,2})[:u](\d{2})?\b/i);
+					if (timeMatch) {
+						startHour = Math.min(23, Math.max(0, Number(timeMatch[1])));
+						startMin = timeMatch[2] ? Math.min(59, Math.max(0, Number(timeMatch[2]))) : 0;
+						text = text.replace(timeMatch[0], '').trim();
+					}
+				}
+
+				const start = isAllDay ? new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0) : new Date(day.getFullYear(), day.getMonth(), day.getDate(), startHour, startMin, 0);
+				const end = isAllDay ? new Date(day.getFullYear(), day.getMonth(), day.getDate(), 23, 59, 0) : new Date(start.getTime() + durationMins * 60 * 1000);
+
+				const dateLabel = start.toLocaleDateString('nl-BE', { weekday: 'short', day: '2-digit', month: '2-digit' });
+				const timeLabel = isAllDay
+					? 'Hele dag'
+					: `${String(start.getHours()).padStart(2, '0')}:${String(start.getMinutes()).padStart(2, '0')}–${String(end.getHours()).padStart(2, '0')}:${String(end.getMinutes()).padStart(2, '0')}`;
+
+				return {
+					eventType,
+					typeLabel,
+					subject: text.replace(/\s{2,}/g, ' ').trim() || `Nieuwe ${typeLabel.toLowerCase()}`,
+					location,
+					dossierCode,
+					projectId,
+					isAllDay,
+					hasSpecificTime: !isAllDay,
+					startAt: start.toISOString(),
+					endAt: end.toISOString(),
+					label: [dateLabel, timeLabel, location ? `@${location}` : '', dossierCode, projectId].filter(Boolean).join(' · '),
+				};
+			}
+
+			function triggerQuickAgenda(raw) {
+				try {
+					const parsed = parseQuickAgenda(raw);
+					const payload = {
+						subject: parsed.subject,
+						eventType: parsed.eventType,
+						startAt: parsed.startAt,
+						endAt: parsed.endAt,
+						isAllDay: parsed.isAllDay,
+						hasSpecificTime: parsed.hasSpecificTime,
+						location: parsed.location,
+						dossierCode: parsed.dossierCode,
+						projectId: parsed.projectId,
+					};
+					if (typeof api?.spotlightSummonAgenda === 'function') {
+						api.spotlightSummonAgenda(payload);
+						return;
+					}
+					const params = new URLSearchParams({ spotlightNew: '1', subject: payload.subject, eventType: payload.eventType, startAt: payload.startAt, endAt: payload.endAt });
+					if (payload.isAllDay) params.set('isAllDay', '1');
+					if (payload.location) params.set('location', payload.location);
+					if (payload.dossierCode) params.set('dossierCode', payload.dossierCode);
+					if (payload.projectId) params.set('projectId', payload.projectId);
+					if (typeof api?.spotlightNavigate === 'function') {
+						api.spotlightNavigate(`https://app.crea-accent.app/planning?${params.toString()}`);
+						return;
+					}
+					hint.textContent = 'NO IPC';
+				} catch (err) {
+					hint.textContent = 'ERR';
+					console.error(err);
+				}
+			}
+
+			function triggerAskAi(promptText) {
+				try {
+					const clean = promptText.replace(/^(\?|\/ai)\s*/i, '').trim();
+					if (!clean) return;
+					if (typeof api?.spotlightSummonAi === 'function') {
+						api.spotlightSummonAi(clean);
+						return;
+					}
+					if (typeof api?.spotlightNavigate === 'function') {
+						api.spotlightNavigate(`https://app.crea-accent.app?spotlightAi=${encodeURIComponent(clean)}`);
+						return;
+					}
+					hint.textContent = 'NO IPC';
+				} catch (err) {
+					hint.textContent = 'ERR';
+					console.error(err);
+				}
+			}
+
+			function syncHeight() {
+				// Dynamic viewport height handled cleanly by CSS inside the transparent overlay
+			}
+
+			function render() {
+				resultsEl.innerHTML = '';
+				if (specialPanel) {
+					const card = document.createElement('div');
+					card.className = 'panel-card';
+					const t = document.createElement('div');
+					t.className = 'panel-title';
+					t.textContent = specialPanel.title;
+					const b = document.createElement('div');
+					b.className = 'panel-body';
+					b.textContent = specialPanel.body;
+					card.appendChild(t);
+					card.appendChild(b);
+					if (specialPanel.actionUrl && specialPanel.actionLabel) {
+						const actions = document.createElement('div');
+						actions.className = 'panel-actions';
+						const btn = document.createElement('button');
+						btn.className = 'btn btn-primary';
+						btn.textContent = specialPanel.actionLabel;
+						btn.onclick = () => api?.spotlightNavigate?.(specialPanel.actionUrl);
+						actions.appendChild(btn);
+						card.appendChild(actions);
+					}
+					resultsEl.appendChild(card);
+					return;
+				}
+				const q = input.value.trim();
+				if (!q) {
+					return;
+				}
+				if (items.length === 0) {
+					if (q.length >= 2) {
+						const empty = document.createElement('div');
+						empty.className = 'empty-state';
+						empty.textContent = hint.textContent === '...' ? 'Zoeken...' : `Geen resultaten voor "${q}"`;
+						resultsEl.appendChild(empty);
+					}
+					return;
+				}
+				let lastSection = '';
+				items.forEach((it, idx) => {
+					if (it.section !== lastSection) {
+						lastSection = it.section;
+						const g = document.createElement('div');
+						g.className = 'group-title';
+						g.textContent = lastSection;
+						resultsEl.appendChild(g);
+					}
+					const row = document.createElement('div');
+					row.className = 'item' + (idx === selectedIdx ? ' active' : '');
+					const main = document.createElement('div');
+					main.className = 'item-main';
+					const t = document.createElement('div');
+					t.className = 'item-title';
+					t.textContent = it.title;
+					main.appendChild(t);
+					if (it.sub) {
+						const s = document.createElement('div');
+						s.className = 'item-sub';
+						s.textContent = it.sub;
+						main.appendChild(s);
+					}
+					row.appendChild(main);
+					if (it.badge) {
+						const b = document.createElement('span');
+						b.className = 'item-badge';
+						b.textContent = it.badge;
+						row.appendChild(b);
+					}
+					row.addEventListener('mouseenter', () => {
+						selectedIdx = idx;
+						resultsEl.querySelectorAll('.item').forEach((el, elIdx) => {
+							el.classList.toggle('active', elIdx === idx);
+						});
+					});
+					row.addEventListener('click', (e) => {
+						e.preventDefault();
+						if (it.action === 'create_agenda') {
+							triggerQuickAgenda(it.payload || '');
+						} else if (it.action === 'ask_ai') {
+							triggerAskAi(it.payload || '');
+						} else if (it.url) {
+							api?.spotlightNavigate?.(it.url);
+						}
+					});
+					resultsEl.appendChild(row);
+				});
+				const activeEl = resultsEl.querySelector('.item.active');
+				if (activeEl) activeEl.scrollIntoView({ block: 'nearest' });
+				syncHeight();
+			}
+
+			function filterStatic(q) {
+				if (!q) return [];
+				const toks = q.toLowerCase().split(/\s+/).filter(Boolean);
+				return STATIC_APPS.filter((a) => {
+					const hay = `${a.title} ${a.sub} ${a.keywords}`.toLowerCase();
+					return toks.every((t) => hay.includes(t));
+				});
+			}
+
+			async function runSearch() {
+				specialPanel = null;
+				const q = input.value.trim();
+				if (!q) {
+					items = [];
+					selectedIdx = 0;
+					hint.textContent = 'ESC';
+					render();
+					return;
+				}
+				if (/^\/(agenda|afspraak|taak|werkbon)\b/i.test(q)) {
+					const parsed = parseQuickAgenda(q);
+					items = [
+						{
+							section: `Nieuwe ${parsed.typeLabel}`,
+							title: `${parsed.typeLabel}: ${parsed.subject}`,
+							sub: `${parsed.label} · Druk op Enter om op te slaan`,
+							badge: parsed.typeLabel,
+							action: 'create_agenda',
+							payload: q,
+						},
+					];
+					selectedIdx = 0;
+					hint.textContent = 'ENTER';
+					render();
+					return;
+				}
+				if (/^(\?|\/ai)\b/i.test(q)) {
+					const clean = q.replace(/^(\?|\/ai)\s*/i, '').trim();
+					items = clean
+						? [{ section: 'CreAI Assistent', title: `Vraag aan CreAI: "${clean}"`, sub: 'Druk op Enter om antwoord op te halen', badge: 'AI', action: 'ask_ai', payload: q }]
+						: [];
+					selectedIdx = 0;
+					hint.textContent = clean ? 'ENTER' : 'ESC';
+					render();
+					return;
+				}
+				const staticMatches = filterStatic(q);
+				const quickActions =
+					q.length >= 3
+						? [
+								{
+									section: 'Snelle acties',
+									title: `Agenda-item maken: "${q}"`,
+									sub: 'Maak meteen een afspraak aan in de agenda',
+									badge: '+ Agenda',
+									action: 'create_agenda',
+									payload: q,
+								},
+								{ section: 'Snelle acties', title: `Vraag aan CreAI: "${q}"`, sub: 'Stel deze vraag rechtstreeks aan de ingebouwde AI', badge: 'CreAI', action: 'ask_ai', payload: q },
+							]
+						: [];
+				if (q.length < 2) {
+					items = staticMatches;
+					selectedIdx = 0;
+					hint.textContent = staticMatches.length > 0 ? 'ENTER' : 'ESC';
+					render();
+					return;
+				}
+				const seq = ++reqSeq;
+				hint.textContent = '...';
+				items = [...staticMatches, ...quickActions];
+				selectedIdx = 0;
+				render();
+				try {
+					const live = (await api?.spotlightSearch?.(q)) || [];
+					if (seq !== reqSeq) return;
+					items = [...live, ...staticMatches, ...quickActions];
+					selectedIdx = 0;
+				} catch {
+					if (seq !== reqSeq) return;
+				} finally {
+					if (seq === reqSeq) {
+						hint.textContent = 'ENTER';
+						render();
+					}
+				}
+			}
+
+			input.addEventListener('input', () => {
+				clearTimeout(searchTimer);
+				const val = input.value.trim();
+				if (/^(\/(agenda|afspraak|taak|werkbon|ai)\b|\?)/i.test(val) || !val) {
+					void runSearch();
+					return;
+				}
+				searchTimer = setTimeout(runSearch, 160);
+			});
+
+			window.addEventListener('keydown', (e) => {
+				if (e.key === 'Escape') {
+					e.preventDefault();
+					api?.spotlightClose?.();
+				} else if (e.key === 'ArrowDown') {
+					if (items.length === 0) return;
+					e.preventDefault();
+					selectedIdx = (selectedIdx + 1) % items.length;
+					render();
+				} else if (e.key === 'ArrowUp') {
+					if (items.length === 0) return;
+					e.preventDefault();
+					selectedIdx = (selectedIdx - 1 + items.length) % items.length;
+					render();
+				} else if (e.key === 'Enter') {
+					e.preventDefault();
+					const q = input.value.trim();
+					const target = items[selectedIdx];
+					if (target?.action === 'create_agenda') {
+						triggerQuickAgenda(target.payload || q);
+					} else if (target?.action === 'ask_ai') {
+						triggerAskAi(target.payload || q);
+					} else if (target?.url) {
+						api?.spotlightNavigate?.(target.url);
+					} else if (/^\/(agenda|afspraak|taak|werkbon)\b/i.test(q)) {
+						triggerQuickAgenda(q);
+					} else if (/^(\?|\/ai)\b/i.test(q)) {
+						triggerAskAi(q);
+					}
+				}
+			});
+
+			document.addEventListener('mousedown', (e) => {
+				if (!shell.contains(e.target)) {
+					api?.spotlightClose?.();
+				}
+			});
+
+			api?.onSpotlightReset?.(() => {
+				input.value = '';
+				items = [];
+				specialPanel = null;
+				selectedIdx = 0;
+				hint.textContent = 'ESC';
+				render();
+				setTimeout(() => input.focus(), 20);
+			});
+		</script>
+	</body>
+</html>
